@@ -33,7 +33,7 @@ dependencies = [
   "phonenumbers>=9.0.43",
   "pillow==12.3.0",
   "psycopg[binary]==3.3.4",
-  "python-slugify==8.0.4",
+  "python-slugify==9.2.1",
   "redis==8.0.1",
   "sentry-sdk==2.66.1",
   "strawberry-graphql-django>=0.86.5",
