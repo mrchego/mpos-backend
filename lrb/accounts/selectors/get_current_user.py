@@ -2,6 +2,8 @@ def get_current_user(info):
     request = info.context.request
     if not request.user.is_authenticated:
         return None
+    if request.session.get("surface") == "pos":
+        return None
     return request.user
 
 

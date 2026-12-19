@@ -130,6 +130,16 @@ POLICIES: Mapping[str, Policy] = {
         Policy("password_change", (Layer("actor", Window(5, 900)), Layer("ip", Window(20, 900))), failure="closed"),
         # Creating companies.
         Policy("register", (Layer("ip", Window(5, 3600)),), failure="closed", penalty=PenaltyRule()),
+
+        # Finding a business from an email. Public, so it is the most enumerable endpoint we have.
+        Policy("pos_lookup", (Layer("ip", Window(20, 900)), Layer("subject", Window(8, 900))),
+               failure="closed", penalty=PenaltyRule()),
+        # Guessing pairing codes (8 chars, ~40 bits, 10 minutes, single use).
+        Policy("pos_pair", (Layer("ip", Window(10, 900)), Layer("subject", Window(5, 900))),
+               failure="closed", penalty=PenaltyRule()),
+        # PIN guessing. Per waiter name AND per address; the credential also locks itself.
+        Policy("pos_pin", (Layer("ip", Window(40, 60)), Layer("subject", Window(6, 60))),
+               failure="local", penalty=PenaltyRule()),
     )
 }
 
@@ -165,6 +175,13 @@ OPERATIONS: Mapping[str, OperationRule] = {
     "businessCategories": OperationRule("api", 1),
 
     "dashboard": OperationRule("api", 5),
+
+    "findCompaniesForPos": OperationRule("pos_lookup", 1, ("identifier",)),
+    "pairPosDevice": OperationRule("pos_pair", 1, ("input", "code")),
+    "posLogin": OperationRule("pos_pin", 1, ("input", "handle")),
+    "verifyActingPin": OperationRule("pos_pin", 1, ("input", "handle")),
+    "changePosPin": OperationRule("password_change", 1),
+
     **{
         name: OperationRule("heavy", 1)
         for name in (
@@ -180,7 +197,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
 # Operations that MUST keep a strict rule. A test checks they still exist in the schema,
 # so renaming `forgotPassword` cannot silently demote it to the generic policy.
 STRICT_OPERATIONS = ("login", "forgotPassword", "requestEmailVerification",
-                     "verifyEmailCode", "resetPassword", "changePassword", "registerCompany")
+                     "verifyEmailCode", "resetPassword", "changePassword", "registerCompany","findCompaniesForPos", "pairPosDevice", "posLogin", "verifyActingPin")
 
 
 def rule_for(field_name: str, kind: str) -> OperationRule:

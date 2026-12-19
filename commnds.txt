@@ -22,4 +22,20 @@ Domain.objects.get_or_create(domain="public.localhost", defaults={"tenant": publ
 docker compose -f docker-compose.local.yml run --rm django python manage.py makemigrations
 docker compose -f docker-compose.local.yml run --rm django python manage.py migrate_schemas --shared
 docker compose -f docker-compose.local.yml run --rm django python manage.py migrate_schemas    
-docker compose -f docker-compose.local.yml run --rm django python manage.py migrate_schemas --tenant                                          
+docker compose -f docker-compose.local.yml run --rm django python manage.py migrate_schemas --tenant  
+docker compose -f docker-compose.local.yml run --rm django python manage.py startapp appname srcfolder/appname 
+
+
+------------------DELETE DOCKER CONTAINERS DUE TO SPACE ----------------
+# Stop all running containers
+docker compose -f docker-compose.local.yml down
+
+# Remove all containers (including stopped ones)
+docker container prune -f
+
+# Remove all images
+docker image prune -a -f
+
+# Or more aggressively, remove everything:
+docker system prune -a --volumes -f
+------------------DELETE DOCKER CONTAINERS DUE TO SPACE ----------------

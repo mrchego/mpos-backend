@@ -35,6 +35,7 @@ class AuthMutation:
         try:
             user = login_action(email=input.email, password=input.password)
             django_login(info.context.request, user)
+            info.context.request.session["surface"] = "backoffice"
             return AuthMutationPayload(success=True, user=user)
         except ApplicationError as e:
             return AuthMutationPayload(

@@ -217,6 +217,8 @@ class RateLimitMiddleware:
     APPLICATION_ERROR = "APPLICATION_ERROR"
     ALREADY_ASSIGNED = "ALREADY_ASSIGNED"
     RATE_LIMITED = "RATE_LIMITED"
+    DEVICE_NOT_PAIRED = "DEVICE_NOT_PAIRED"
+    ACTING_PIN_REQUIRED = "ACTING_PIN_REQUIRED"
 
     # Authentication
     INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
@@ -1357,6 +1359,15 @@ POLICIES: Mapping[str, Policy] = {
         Policy("password_change", (Layer("actor", Window(5, 900)), Layer("ip", Window(20, 900))), failure="closed"),
         # Creating companies.
         Policy("register", (Layer("ip", Window(5, 3600)),), failure="closed", penalty=PenaltyRule()),
+        # Finding a business from an email. Public, so it is the most enumerable endpoint we have.
+        Policy("pos_lookup", (Layer("ip", Window(20, 900)), Layer("subject", Window(8, 900))),
+               failure="closed", penalty=PenaltyRule()),
+        # Guessing pairing codes (8 chars, ~40 bits, 10 minutes, single use).
+        Policy("pos_pair", (Layer("ip", Window(10, 900)), Layer("subject", Window(5, 900))),
+               failure="closed", penalty=PenaltyRule()),
+        # PIN guessing. Per waiter name AND per address; the credential also locks itself.
+        Policy("pos_pin", (Layer("ip", Window(40, 60)), Layer("subject", Window(6, 60))),
+               failure="local", penalty=PenaltyRule()),
     )
 }
 
@@ -1378,6 +1389,11 @@ OPERATIONS: Mapping[str, OperationRule] = {
     "inviteStaff": OperationRule("invite", 1),
     "resendInvitation": OperationRule("invite", 1),
     "dashboard": OperationRule("api", 5),
+    "findCompaniesForPos": OperationRule("pos_lookup", 1, ("identifier",)),
+    "pairPosDevice": OperationRule("pos_pair", 1, ("input", "code")),
+    "posLogin": OperationRule("pos_pin", 1, ("input", "handle")),
+    "verifyActingPin": OperationRule("pos_pin", 1, ("input", "handle")),
+    "changePosPin": OperationRule("password_change", 1),
     **{
         name: OperationRule("heavy", 1)
         for name in (
@@ -1393,7 +1409,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
 # Operations that MUST keep a strict rule. A test checks they still exist in the schema,
 # so renaming `forgotPassword` cannot silently demote it to the generic policy.
 STRICT_OPERATIONS = ("login", "forgotPassword", "requestEmailVerification",
-                     "verifyEmailCode", "resetPassword", "changePassword", "registerCompany")
+                     "verifyEmailCode", "resetPassword", "changePassword", "registerCompany","findCompaniesForPos", "pairPosDevice", "posLogin", "verifyActingPin)
 
 
 def rule_for(field_name: str, kind: str) -> OperationRule:
@@ -4240,10 +4256,10 @@ TENANT_APPS = [
     "lrb.authorization.apps.AuthorizationConfig",
     "lrb.identity.apps.IdentityConfig",
     "lrb.staff.apps.StaffConfig",
-    "lrb.branches.apps.BranchesConfig,
+    "lrb.branches.apps.BranchesConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
-    # add lrb.categories / lrb.orders here when you install them
+    "lrb.pos.apps.PosConfig",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
@@ -5103,6 +5119,8 @@ def get_current_user_or_raise(info: strawberry.Info ,*,
  -> get_current_user.py ->  def get_current_user(info):
     request = info.context.request
     if not request.user.is_authenticated:
+        return None
+    if request.session.get("surface") == "pos":
         return None
     return request.user
 
@@ -6417,8 +6435,8 @@ AUTHORIZATION APP
 
 --------------------------------------------------------------------------------------------
 permissions.py -> from lrb.products.permissions import PERMISSION_REGISTRY as PRODUCTS_PERMISSIONS
-
-PERMISSION_REGISTRY = [*PRODUCTS_PERMISSIONS,] ->  decorators.py -> from functools import wraps
+from lrb.pos.permissions import PERMISSION_REGISTRY as POS_PERMISSIONS
+PERMISSION_REGISTRY = [*PRODUCTS_PERMISSIONS, *POS_PERMISSIONS]->  decorators.py -> from functools import wraps
 
 from lrb.authorization.selectors.user_has_permission import user_has_permission
 from lrb.core.exceptions import AppPermissionDeniedError
@@ -6429,6 +6447,8 @@ def _tenant_user(info):
     user = info.context.request.user
     if not user.is_authenticated:
         raise AppPermissionDeniedError("Authentication required.")
+    if info.context.request.session.get(SURFACE_KEY) == SURFACE_POS:
+        raise AppPermissionDeniedError("This is a point-of-sale session. Sign in to the back office to do that.")
     if not user.company_id:
         raise AppPermissionDeniedError("No company context.")
     assert_company_active(user)
@@ -8001,6 +8021,8 @@ def register_company(
         report_delivery_time=report_delivery_time,
     )
     with tenant_context(company):
+    from lrb.company.services.lookup_keys import sync_company_lookup_keys
+    sync_company_lookup_keys(company=company)
         admin = create_user(
             email=admin_email,
             first_name=admin_first_name,
@@ -8014,7 +8036,30 @@ def register_company(
         send_email_verification_code(user=admin)
     return company, admin
 
--> models -> choices.py -> from django.db import models
+-> models ->lookup_key.py -> from django.db import models
+
+from lrb.core.models.base import BaseModel
+
+
+class CompanyLookupKey(BaseModel):
+    """PUBLIC schema. Lets the POS find a company from a founder's email (later: phone)
+    without searching every company's private schema. Written by sync_company_lookup_keys."""
+
+    class Kind(models.TextChoices):
+        EMAIL = "email", "Email"
+        PHONE = "phone", "Phone"
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="lookup_keys")
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    value = models.CharField(max_length=255)  # normalised: emails lower-cased
+
+    class Meta:
+        constraints = [
+            # Not unique on (kind, value): one person may found two businesses.
+            models.UniqueConstraint(fields=["company", "kind", "value"], name="unique_lookup_key_per_company"),
+        ]
+        indexes = [models.Index(fields=["kind", "value"])]
+ -> choices.py -> from django.db import models
 
 
 class BusinessCategory(models.TextChoices):
@@ -8149,7 +8194,44 @@ class CompanySettings(BaseModel):
     def __str__(self):
         return f"{self.company.name} Settings"
 
--> selectors -> get_cached_company_settings.py -> from lrb.company.cache_policies import COMPANY_SETTINGS
+-> selectors ->find_companies_for_pos.py -> from __future__ import annotations
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email as django_validate_email
+
+from lrb.company.models.company import Company
+from lrb.company.models.lookup_key import CompanyLookupKey
+from lrb.company.services.lookup_keys import normalize_email_key
+from lrb.core.exceptions import AppValidationError
+from lrb.core.tenancy import require_public_schema
+
+MAX_RESULTS = 10
+
+
+def normalize_lookup_identifier(raw: str) -> tuple[str, str]:
+    """Email today. Phone numbers plug in here later as ("phone", e164) with no other change."""
+    value = (raw or "").strip()
+    if "@" not in value:
+        raise AppValidationError("Enter the owner's email address.", field="identifier")
+    value = normalize_email_key(value)
+    try:
+        django_validate_email(value)
+    except ValidationError:
+        raise AppValidationError("Enter the owner's email address.", field="identifier")
+    return CompanyLookupKey.Kind.EMAIL, value
+
+
+def find_companies_for_pos(*, identifier: str) -> list[Company]:
+    require_public_schema()
+    kind, value = normalize_lookup_identifier(identifier)
+    ids = CompanyLookupKey.objects.filter(kind=kind, value=value).values("company_id")
+    return list(Company.objects.filter(pk__in=ids, is_active=True).order_by("name")[:MAX_RESULTS])
+
+
+def pos_app_url(*, company: Company) -> str:
+    return settings.FRONTEND_URL_TEMPLATE.format(slug=company.slug).rstrip("/") + "/pos"
+ -> get_cached_company_settings.py -> from lrb.company.cache_policies import COMPANY_SETTINGS
 from lrb.core.cache import cached_read
 from lrb.core.exceptions import ApplicationError, ErrorCode
 
@@ -8224,7 +8306,48 @@ def is_slug_available(*, slug: str) -> bool:
         slug = validate_tenant_slug(value=slug)
     except AppValidationError:
         return False
-    return not Company.objects.filter(slug=slug).exists() ->services -> create_company.py -> import io
+    return not Company.objects.filter(slug=slug).exists() ->services ->lookup_keys.py -> from __future__ import annotations
+
+from django.db import transaction
+from django.db.models import Q
+from django_tenants.utils import get_public_schema_name, schema_context, tenant_context
+
+from lrb.company.models.lookup_key import CompanyLookupKey
+
+
+def normalize_email_key(email: str) -> str:
+    return (email or "").strip().lower()
+
+
+def sync_company_lookup_keys(*, company) -> None:
+    """Make the company's email keys equal: its own email + every active founder/co-founder.
+    Safe from any schema, and idempotent. Call it whenever a founder is created, changes email,
+    is promoted/demoted, or is deactivated."""
+    from lrb.accounts.models import User
+
+    with tenant_context(company):
+        wanted = {
+            normalize_email_key(e)
+            for e in User.objects.filter(company_id=company.pk, is_active=True)
+            .filter(Q(is_founder=True) | Q(is_cofounder=True))
+            .values_list("email", flat=True)
+        }
+    wanted.add(normalize_email_key(company.email))
+    wanted.discard("")
+
+    with schema_context(get_public_schema_name()), transaction.atomic():
+        have = set(
+            CompanyLookupKey.objects.filter(company=company, kind=CompanyLookupKey.Kind.EMAIL).values_list(
+                "value", flat=True
+            )
+        )
+        CompanyLookupKey.objects.filter(
+            company=company, kind=CompanyLookupKey.Kind.EMAIL, value__in=have - wanted
+        ).delete()
+        CompanyLookupKey.objects.bulk_create(
+            [CompanyLookupKey(company=company, kind=CompanyLookupKey.Kind.EMAIL, value=v) for v in wanted - have]
+        )
+ -> create_company.py -> import io
 from datetime import time
 
 from django.conf import settings
@@ -8485,7 +8608,22 @@ def update_company(
             code=ErrorCode.COMPANY_ALREADY_EXISTS,
         )
     return company
--> management -> commands -> bootstrap_public_tenant.py -> from django.conf import settings
+-> management -> commands ->backfill_company_lookup_keys.py -> from django.core.management.base import BaseCommand
+
+from lrb.company.models.company import Company
+from lrb.company.services.lookup_keys import sync_company_lookup_keys
+
+
+class Command(BaseCommand):
+    help = "Create POS lookup keys (company email + founder emails) for every existing company."
+
+    def handle(self, *args, **options):
+        n = 0
+        for company in Company.objects.exclude(schema_name="public"):
+            sync_company_lookup_keys(company=company)
+            n += 1
+        self.stdout.write(self.style.SUCCESS(f"Synced lookup keys for {n} companies."))
+ -> bootstrap_public_tenant.py -> from django.conf import settings
 from django.core.management.base import BaseCommand
 from django_tenants.utils import get_public_schema_name
 
@@ -8520,7 +8658,34 @@ class BusinessCategoryChoice:
 
 def business_category_choices() -> List[BusinessCategoryChoice]:
     return [BusinessCategoryChoice(value=v, label=str(label)) for v, label in BusinessCategory.choices]
- -> types.py -> from typing import Optional
+ -> pos_lookup.py -> from typing import List
+
+import strawberry
+
+from lrb.company.selectors.find_companies_for_pos import find_companies_for_pos, pos_app_url
+from lrb.core.exceptions import ApplicationError
+
+
+@strawberry.type
+class PosCompanyLookupType:
+    name: str
+    slug: str
+    app_url: str
+
+
+@strawberry.type
+class PosLookupQuery:
+    @strawberry.field
+    def find_companies_for_pos(self, identifier: str) -> List[PosCompanyLookupType]:
+        """Founder email -> the business(es) to open. A malformed or unknown email gets the SAME
+        empty answer, so the screen can't be used to test which emails exist beyond that.
+        Rate-limited hard (see policies: pos_lookup)."""
+        try:
+            companies = find_companies_for_pos(identifier=identifier)
+        except ApplicationError:
+            return []
+        return [PosCompanyLookupType(name=c.name, slug=c.slug, app_url=pos_app_url(company=c)) for c in companies]
+-> types.py -> from typing import Optional
 
 from strawberry import auto
 import strawberry
@@ -8689,10 +8854,10 @@ from lrb.company.workflows.register_company import (
 )
 from lrb.core.exceptions import ApplicationError
 from lrb.core.graphql.errors import format_application_error
-
+from lrb.company.graphql.pos_lookup import PosLookupQuery
 
 @strawberry.type
-class PlatformQuery:
+class PlatformQuery(PosLookupQuery):
     @strawberry.field
     def workspace_available(self, slug: str) -> bool:
         return is_slug_available(slug=slug)
@@ -9337,6 +9502,7 @@ class AuthMutation:
         try:
             user = login_action(email=input.email, password=input.password)
             django_login(info.context.request, user)
+            info.context.request.session["surface"] = "backoffice"
             return AuthMutationPayload(success=True, user=user)
         except ApplicationError as e:
             return AuthMutationPayload(
@@ -12422,7 +12588,8 @@ from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
 from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
-
+from lrb.pos.graphql.queries import PosQuery
+from lrb.pos.graphql.mutations import PosMutation
 
 @strawberry.type
 class Query(
@@ -12437,6 +12604,7 @@ class Query(
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
+    PosQuery,
 ):
     pass
 
@@ -12448,7 +12616,8 @@ class Mutation(
     AuthMutation,
     StaffMutation,
     BranchMutation,
-    ProductMutation
+    ProductMutation,
+    PosMutation,
 ):
     pass
 
@@ -12551,6 +12720,1435 @@ if settings.DEBUG:
 
 handler403 = "lrb.core.views.forbidden"
 handler404 = "lrb.core.views.not_found"
- 
+
+ --------------------------------------------------------------------------------------------
+
+POS APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.core.exceptions import ValidationError
+from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
+from django.utils import timezone
+
+from lrb.core.models.base import BaseModel
+
+
+class PosDevice(BaseModel):
+    """One paired tablet or phone. The browser holds a random secret in an HttpOnly cookie;
+    only its keyed hash is stored here, so a database leak yields no usable device."""
+
+    class Mode(models.TextChoices):
+        STATION = "station", "Shared terminal"
+        PERSONAL = "personal", "Personal phone"
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="pos_devices")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.CASCADE, related_name="pos_devices")
+    name = models.CharField(max_length=80)
+    mode = models.CharField(max_length=10, choices=Mode.choices)
+    # Personal phones may be locked to one waiter. Stations never are.
+    assigned_user = models.ForeignKey(
+        "accounts.User", null=True, blank=True, on_delete=models.CASCADE, related_name="pos_devices"
+    )
+    token_hash = models.CharField(max_length=64, unique=True, editable=False)
+    paired_by = models.ForeignKey(
+        "accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["company", "revoked_at"])]
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(mode="station", assigned_user__isnull=False),
+                name="pos_station_has_no_assigned_user",
+            )
+        ]
+
+    @property
+    def is_active(self) -> bool:
+        return self.revoked_at is None
+
+    def clean(self):
+        if self.branch_id and self.branch.company_id != self.company_id:
+            raise ValidationError("A device's branch must belong to its company.")
+        if self.assigned_user_id and self.assigned_user.company_id != self.company_id:
+            raise ValidationError("A device can only be assigned to a user of its company.")
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.name} ({self.get_mode_display()})"
+
+
+class PosPairingCode(BaseModel):
+    """Short-lived, single-use code a manager reads out to pair a new device."""
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="pos_pairing_codes")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.CASCADE, related_name="+")
+    name = models.CharField(max_length=80)
+    mode = models.CharField(max_length=10, choices=PosDevice.Mode.choices)
+    assigned_user = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.CASCADE, related_name="+")
+    created_by = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    code_hash = models.CharField(max_length=64, unique=True, editable=False)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    device = models.OneToOneField(PosDevice, null=True, blank=True, on_delete=models.SET_NULL, related_name="pairing_code")
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    @property
+    def is_usable(self) -> bool:
+        return self.used_at is None and timezone.now() < self.expires_at
+
+
+class PosCredential(BaseModel):
+    """A waiter's name + PIN. Separate from the password on purpose: a PIN is short, so it is
+    only ever accepted on a paired device, and never opens the back office."""
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="pos_credentials")
+    user = models.OneToOneField("accounts.User", on_delete=models.CASCADE, related_name="pos_credential")
+    handle = models.CharField(max_length=40)  # the name typed at sign-in, stored lower-case
+    pin_hash = models.CharField(max_length=255)
+    pin_set_at = models.DateTimeField(default=timezone.now)
+    must_change_pin = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    failed_attempts = models.PositiveIntegerField(default=0)
+    locked_until = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["handle"]
+        constraints = [
+            models.UniqueConstraint(Lower("handle"), "company", name="unique_pos_handle_per_company"),
+        ]
+
+    @property
+    def is_locked(self) -> bool:
+        return self.locked_until is not None and self.locked_until > timezone.now()
+
+    def clean(self):
+        if self.user_id and self.user.company_id != self.company_id:
+            raise ValidationError("A credential's user must belong to its company.")
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.handle
+-> constants.py->  """Every POS number and key lives here, once."""
+from django.conf import settings
+
+# --- PINs -------------------------------------------------------------------
+PIN_MIN_LENGTH = 5
+PIN_MAX_LENGTH = 6
+MAX_FAILED_PIN_ATTEMPTS = 5          # wrong PINs in a row before the waiter is locked
+PIN_LOCK_SECONDS = 5 * 60
+
+# --- Device pairing ---------------------------------------------------------
+PAIRING_CODE_LENGTH = 8
+# No 0/O, 1/I/L: a code is read off one screen and typed on another.
+PAIRING_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+PAIRING_CODE_TTL_SECONDS = 10 * 60
+DEVICE_COOKIE_MAX_AGE = 365 * 24 * 3600
+
+# --- Sessions ---------------------------------------------------------------
+SURFACE_KEY = "surface"
+SURFACE_POS = "pos"
+SURFACE_BACKOFFICE = "backoffice"
+SESSION_DEVICE_KEY = "pos_device_id"
+SESSION_BRANCH_KEY = "pos_branch_id"
+POS_SESSION_SECONDS = 12 * 3600      # absolute; the screen also locks itself when idle
+
+# --- Shared terminal ("acting as") -----------------------------------------
+ACTING_TTL_SECONDS = 90
+
+
+def device_cookie_name() -> str:
+    """`__Host-` needs Secure + no Domain + Path=/, so it only exists in production
+    (the same rule your session cookie follows)."""
+    return "__Host-pos_device" if getattr(settings, "SESSION_COOKIE_SECURE", False) else "pos_device"
+-> apps.py -> from django.apps import AppConfig
+from django.utils.translation import gettext_lazy as _
+
+
+class PosConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.pos"
+    label = "pos"
+    verbose_name = _("Point of sale")
+->validators.py -> import re
+
+from lrb.core.exceptions import AppValidationError
+from lrb.pos.constants import PIN_MAX_LENGTH, PIN_MIN_LENGTH
+
+_HANDLE_RE = re.compile(r"^[a-z][a-z0-9._-]{1,39}$")
+
+
+def normalize_handle(raw: str) -> str:
+    handle = (raw or "").strip().lower()
+    if not _HANDLE_RE.match(handle):
+        raise AppValidationError(
+            "Use 2-40 letters or numbers, starting with a letter. Dots, dashes and underscores are fine.",
+            field="handle",
+        )
+    return handle
+
+
+def _is_sequence(pin: str) -> bool:
+    steps = {int(b) - int(a) for a, b in zip(pin, pin[1:])}
+    return steps == {1} or steps == {-1}
+
+
+def validate_pin(pin: str) -> str:
+    if not isinstance(pin, str) or not pin.isascii() or not pin.isdigit():
+        raise AppValidationError("A PIN is digits only.", field="pin")
+    if not PIN_MIN_LENGTH <= len(pin) <= PIN_MAX_LENGTH:
+        raise AppValidationError(
+            f"A PIN is {PIN_MIN_LENGTH} to {PIN_MAX_LENGTH} digits.", field="pin"
+        )
+    if len(set(pin)) == 1 or _is_sequence(pin):
+        raise AppValidationError("Choose a PIN that is not a repeat or a run like 12345.", field="pin")
+    return pin
+->tokens.py ->"""Secrets for devices and pairing codes. Nothing here touches the database."""
+import hashlib
+import hmac
+import secrets
+
+from django.conf import settings
+
+from lrb.pos.constants import PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH
+
+
+def _keyed_hash(purpose: str, value: str) -> str:
+    key = f"lrb.pos.{purpose}".encode() + settings.SECRET_KEY.encode()
+    return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
+
+
+def new_device_token() -> str:
+    return secrets.token_urlsafe(32)  # 256 bits
+
+
+def hash_device_token(token: str) -> str:
+    return _keyed_hash("device", token)
+
+
+def new_pairing_code() -> str:
+    return "".join(secrets.choice(PAIRING_CODE_ALPHABET) for _ in range(PAIRING_CODE_LENGTH))
+
+
+def normalize_pairing_code(raw: str) -> str:
+    return "".join(ch for ch in (raw or "").upper() if ch.isalnum())
+
+
+def hash_pairing_code(code: str) -> str:
+    return _keyed_hash("pairing", normalize_pairing_code(code))
+
+
+def format_pairing_code(code: str) -> str:
+    half = PAIRING_CODE_LENGTH // 2
+    return f"{code[:half]}-{code[half:]}"
+->permissions.py -># (codename, label, category). Roles are admin-defined collections of these; no role name
+# is ever hardcoded anywhere in the POS code.
+PERMISSION_REGISTRY = [
+    ("pos.sell", "Can take orders and manage customer tabs", "pos"),
+    ("pos.take_payment", "Can take payments and print receipts", "pos"),
+    ("pos.view_kitchen", "Can use the kitchen display", "pos"),
+    ("pos.manage_shift", "Can open and close their own shift", "pos"),
+    ("pos.act_for_waiters", "Can run a shared terminal (waiters post with their own PIN)", "pos"),
+    ("pos.manage_devices", "Can pair and revoke POS devices", "pos"),
+    ("pos.manage_waitstaff", "Can add waitstaff and reset their PINs", "pos"),
+]
+
+# What a non-founder with `pos.manage_waitstaff` may hand out. Anything else (the manage_*
+# permissions, running a shared terminal) is founder-only, so a delegate can't promote themselves.
+DELEGABLE_WAITER_PERMISSIONS = frozenset(
+    {"pos.sell", "pos.take_payment", "pos.view_kitchen", "pos.manage_shift"}
+)
+ALL_POS_CODENAMES = frozenset(c for c, _, _ in PERMISSION_REGISTRY)
+
+STATION_PERMISSION = "pos.act_for_waiters"
+PERSONAL_PERMISSION = "pos.sell"
+
+
+def permission_for_mode(mode: str) -> str:
+    """The permission a person needs to sign in on a device of this mode."""
+    return STATION_PERMISSION if mode == "station" else PERSONAL_PERMISSION
+->mappers_roster.py ->from typing import Optional
+
+from lrb.pos.graphql.types import PosRosterEntryType
+from lrb.pos.selectors.pos import list_pos_roster
+
+
+def _label(user) -> str:
+    return f"{user.first_name} {user.last_name[:1]}.".strip() if user.last_name else user.first_name
+
+
+def roster_entries(*, device, permission: Optional[str] = None):
+    return [
+        PosRosterEntryType(handle=c.handle, display_name=_label(c.user))
+        for c in list_pos_roster(device=device, permission=permission)
+    ]
+-> guards.py->from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import wraps
+
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.core.exceptions import AppPermissionDeniedError, ApplicationError, ErrorCode
+from lrb.core.tenancy import assert_company_active
+from lrb.pos.constants import SESSION_DEVICE_KEY, SURFACE_KEY, SURFACE_POS
+from lrb.pos.models import PosDevice
+from lrb.pos.selectors.pos import get_device_from_request
+
+
+@dataclass(frozen=True)
+class PosContext:
+    user: object
+    device: PosDevice
+    branch_id: str
+
+
+def get_pos_context(info) -> PosContext:
+    """The only way POS code learns who is calling and from where. Four locks:
+    signed in, the session is a POS session, the company is active, and this browser is
+    STILL paired as the same device (so revoking a device cuts it off immediately)."""
+    request = info.context.request
+    user = request.user
+    if not user.is_authenticated or not user.company_id:
+        raise AppPermissionDeniedError("Authentication required.")
+    if request.session.get(SURFACE_KEY) != SURFACE_POS:
+        raise AppPermissionDeniedError("Sign in at the point of sale.")
+    assert_company_active(user)
+    device = get_device_from_request(request)
+    if device is None or request.session.get(SESSION_DEVICE_KEY) != str(device.pk):
+        raise ApplicationError(
+            message="This device is no longer paired. Ask a manager for a pairing code.",
+            code=ErrorCode.DEVICE_NOT_PAIRED,
+        )
+    return PosContext(user=user, device=device, branch_id=str(device.branch_id))
+
+
+def require_pos_permission(codename: str):
+    """POS twin of require_permission. Back-office permissions never open POS resolvers, and
+    POS sessions never open back-office ones."""
+
+    def decorator(resolver):
+        @wraps(resolver)
+        def wrapper(self, info, *args, **kwargs):
+            ctx = get_pos_context(info)
+            if not user_has_permission(user=ctx.user, codename=codename):
+                raise AppPermissionDeniedError(f"Missing permission: {codename}")
+            return resolver(self, info, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+-> selectors -> pos.py -> from __future__ import annotations
+
+from typing import Optional
+
+from django.db.models import Q
+
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.models import BranchAccess
+from lrb.core.tenancy import get_current_tenant, require_company_id
+from lrb.pos.constants import device_cookie_name
+from lrb.pos.models import PosCredential, PosDevice, PosPairingCode
+from lrb.pos.permissions import permission_for_mode
+from lrb.pos.tokens import hash_device_token, hash_pairing_code
+
+
+def get_device_by_token(*, token: Optional[str], company_id) -> Optional[PosDevice]:
+    company_id = require_company_id(company_id)
+    if not token or len(token) > 200:
+        return None
+    return (
+        PosDevice.objects.select_related("branch", "assigned_user")
+        .filter(
+            token_hash=hash_device_token(token),
+            company_id=company_id,
+            revoked_at__isnull=True,
+            branch__is_active=True,
+        )
+        .first()
+    )
+
+
+def get_device_from_request(request) -> Optional[PosDevice]:
+    """The device this browser is paired as. The company comes from the host (the active
+    schema), never from anything the client sends."""
+    token = request.COOKIES.get(device_cookie_name())
+    return get_device_by_token(token=token, company_id=get_current_tenant().pk)
+
+
+def get_credential_by_handle(*, handle: str, company_id) -> Optional[PosCredential]:
+    company_id = require_company_id(company_id)
+    return (
+        PosCredential.objects.select_related("user")
+        .filter(company_id=company_id, handle__iexact=handle)
+        .first()
+    )
+
+
+def get_credential_for_user(*, user_id, company_id) -> Optional[PosCredential]:
+    company_id = require_company_id(company_id)
+    return PosCredential.objects.select_related("user").filter(company_id=company_id, user_id=user_id).first()
+
+
+def list_pos_roster(*, device: PosDevice, permission: Optional[str] = None) -> list[PosCredential]:
+    """Who may use this device: active, assigned to the device's branch (founders always), and
+    holding `permission` (default: the one this device's mode needs to sign in)."""
+    company_id = require_company_id(device.company_id)
+    qs = PosCredential.objects.select_related("user").filter(
+        company_id=company_id, is_active=True, user__is_active=True
+    )
+    if device.assigned_user_id:
+        qs = qs.filter(user_id=device.assigned_user_id)
+    on_branch = BranchAccess.objects.filter(company_id=company_id, branch_id=device.branch_id).values("user_id")
+    qs = qs.filter(Q(user_id__in=on_branch) | Q(user__is_founder=True) | Q(user__is_cofounder=True))
+    needed = permission or permission_for_mode(device.mode)
+    return [
+        c
+        for c in qs.order_by("user__first_name", "handle")
+        if user_has_permission(user=c.user, codename=needed)
+    ]
+
+
+def list_pos_devices(*, company_id, include_revoked: bool = False):
+    company_id = require_company_id(company_id)
+    qs = PosDevice.objects.select_related("branch", "assigned_user").filter(company_id=company_id)
+    if not include_revoked:
+        qs = qs.filter(revoked_at__isnull=True)
+    return qs
+
+
+def get_device(*, device_id, company_id) -> Optional[PosDevice]:
+    company_id = require_company_id(company_id)
+    return PosDevice.objects.filter(pk=device_id, company_id=company_id).first()
+
+
+def list_waitstaff(*, company_id):
+    company_id = require_company_id(company_id)
+    return PosCredential.objects.select_related("user").filter(company_id=company_id)
+
+
+def get_pairing_code(*, code: str, company_id, for_update: bool = False) -> Optional[PosPairingCode]:
+    company_id = require_company_id(company_id)
+    qs = PosPairingCode.objects.filter(company_id=company_id, code_hash=hash_pairing_code(code))
+    if for_update:
+        qs = qs.select_for_update()
+    return qs.first()
+->services -> acting.py -> """Shared terminal: one signed-in operator, but every action is posted under the PIN of the
+waiter who did it, so records and commission go to the right person.
+
+The approval is a signed, short-lived token tied to this session and device. Nothing is
+stored, and a token from another session, device or operator is rejected.
+"""
+from __future__ import annotations
+
+import hashlib
+from typing import Optional
+
+from django.core import signing
+
+from lrb.accounts.selectors.get_user import get_user
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.core.exceptions import (
+    AppPermissionDeniedError,
+    AppValidationError,
+    ApplicationError,
+    ErrorCode,
+)
+from lrb.pos.constants import ACTING_TTL_SECONDS, SESSION_DEVICE_KEY
+from lrb.pos.models import PosDevice
+from lrb.pos.permissions import PERSONAL_PERMISSION, STATION_PERMISSION
+from lrb.pos.selectors.pos import get_credential_by_handle
+from lrb.pos.services.pin import burn_dummy_check, invalid_credentials, verify_pin
+from lrb.pos.validators import normalize_handle
+
+_SALT = "lrb.pos.acting"
+
+
+def _session_fingerprint(session_key: str) -> str:
+    return hashlib.sha256(session_key.encode()).hexdigest()[:16]
+
+
+def verify_acting_pin(*, session_key: str, operator, device: PosDevice, handle: str, pin: str):
+    """Returns (token, waiter_user). Not atomic: wrong-PIN counting must survive the raise."""
+    if device.mode != PosDevice.Mode.STATION or not user_has_permission(user=operator, codename=STATION_PERMISSION):
+        raise AppPermissionDeniedError("This device doesn't post on behalf of other waiters.")
+    cred = None
+    try:
+        cred = get_credential_by_handle(handle=normalize_handle(handle), company_id=device.company_id)
+    except AppValidationError:
+        pass
+    if cred is None or not cred.is_active or not cred.user.is_active:
+        burn_dummy_check(pin)
+        raise invalid_credentials()
+    verify_pin(credential=cred, pin=pin)
+    waiter = cred.user
+    if not user_has_permission(user=waiter, codename=PERSONAL_PERMISSION):
+        raise AppPermissionDeniedError(f"{waiter.first_name} can't take orders.")
+    token = signing.dumps(
+        {"op": str(operator.pk), "w": str(waiter.pk), "d": str(device.pk), "s": _session_fingerprint(session_key)},
+        salt=_SALT,
+    )
+    return token, waiter
+
+
+def resolve_served_by(*, request, operator, device: PosDevice, acting_token: Optional[str]):
+    """The one call order and payment services make to learn WHO gets the credit.
+
+    Shared terminal: an approval token is required, and it names the waiter.
+    Personal phone: the signed-in waiter, always (a token is ignored).
+    """
+    if device.mode != PosDevice.Mode.STATION:
+        return operator
+    if not acting_token:
+        raise ApplicationError(message="Enter your PIN to continue.", code=ErrorCode.ACTING_PIN_REQUIRED)
+    try:
+        data = signing.loads(acting_token, salt=_SALT, max_age=ACTING_TTL_SECONDS)
+    except signing.SignatureExpired:
+        raise ApplicationError(message="That PIN approval expired. Enter your PIN again.", code=ErrorCode.ACTING_PIN_REQUIRED)
+    except signing.BadSignature:
+        raise ApplicationError(message="Enter your PIN to continue.", code=ErrorCode.ACTING_PIN_REQUIRED)
+    if (
+        data.get("op") != str(operator.pk)
+        or data.get("d") != str(device.pk)
+        or data.get("s") != _session_fingerprint(request.session.session_key or "")
+        or request.session.get(SESSION_DEVICE_KEY) != str(device.pk)
+    ):
+        raise AppPermissionDeniedError("That PIN approval isn't valid here.")
+    waiter = get_user(user_id=data["w"], company_id=operator.company_id)
+    if waiter is None or not waiter.is_active:
+        raise AppPermissionDeniedError("That waiter is no longer active.")
+    return waiter
+-> credentials.py ->from __future__ import annotations
+
+from typing import Iterable, Optional
+from uuid import uuid4
+
+from django.contrib.auth.hashers import make_password
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from lrb.accounts.models import User
+from lrb.accounts.selectors.get_user import get_user
+from lrb.accounts.services.create_user import create_user
+from lrb.authorization.models.role import Role
+from lrb.authorization.models.user_role import UserRole
+from lrb.authorization.selectors.get_user_permissions import invalidate_user_permissions_cache
+from lrb.authorization.services.set_user_permissions import set_user_permissions
+from lrb.branches.models import BranchAccess
+from lrb.branches.services.resolve_invite_branches import resolve_invite_branches
+from lrb.core.exceptions import AppPermissionDeniedError, AppValidationError
+from lrb.core.tenancy import require_company_id
+from lrb.pos.models import PosCredential
+from lrb.pos.permissions import ALL_POS_CODENAMES, DELEGABLE_WAITER_PERMISSIONS
+from lrb.pos.selectors.pos import get_credential_for_user
+from lrb.pos.services.pin import verify_pin
+from lrb.pos.validators import normalize_handle, validate_pin
+
+
+def _require_user(*, user_id, company_id) -> User:
+    user = get_user(user_id=user_id, company_id=company_id)
+    if user is None or not user.is_active:
+        raise AppValidationError("Staff member not found.", field="user_id")
+    return user
+
+
+@transaction.atomic
+def create_pos_credential(*, user_id, company_id, handle: str, pin: str, must_change_pin: bool = True) -> PosCredential:
+    company_id = require_company_id(company_id)
+    user = _require_user(user_id=user_id, company_id=company_id)
+    handle = normalize_handle(handle)
+    validate_pin(pin)
+    if get_credential_for_user(user_id=user.pk, company_id=company_id):
+        raise AppValidationError("This person already has POS access.", field="user_id")
+    try:
+        with transaction.atomic():
+            return PosCredential.objects.create(
+                company_id=company_id,
+                user=user,
+                handle=handle,
+                pin_hash=make_password(pin),
+                must_change_pin=must_change_pin,
+            )
+    except IntegrityError:
+        raise AppValidationError("Another waiter already uses that name.", field="handle")
+
+
+@transaction.atomic
+def reset_pos_pin(*, user_id, company_id, new_pin: str) -> PosCredential:
+    """A manager sets a temporary PIN; the waiter must choose their own at next sign-in."""
+    company_id = require_company_id(company_id)
+    cred = get_credential_for_user(user_id=user_id, company_id=company_id)
+    if cred is None:
+        raise AppValidationError("This person has no POS access.", field="user_id")
+    validate_pin(new_pin)
+    cred.pin_hash = make_password(new_pin)
+    cred.pin_set_at = timezone.now()
+    cred.must_change_pin = True
+    cred.failed_attempts = 0
+    cred.locked_until = None
+    cred.save()
+    return cred
+
+
+def change_own_pin(*, user, current_pin: str, new_pin: str) -> PosCredential:
+    """Not atomic: the current-PIN check records failures and must survive the exception."""
+    cred = get_credential_for_user(user_id=user.pk, company_id=user.company_id)
+    if cred is None:
+        raise AppPermissionDeniedError("This account has no POS access.")
+    verify_pin(credential=cred, pin=current_pin)
+    validate_pin(new_pin)
+    if new_pin == current_pin:
+        raise AppValidationError("Choose a different PIN from your current one.", field="new_pin")
+    with transaction.atomic():
+        cred.pin_hash = make_password(new_pin)
+        cred.pin_set_at = timezone.now()
+        cred.must_change_pin = False
+        cred.save()
+    return cred
+
+
+@transaction.atomic
+def set_pos_access_active(*, user_id, company_id, is_active: bool) -> PosCredential:
+    company_id = require_company_id(company_id)
+    cred = get_credential_for_user(user_id=user_id, company_id=company_id)
+    if cred is None:
+        raise AppValidationError("This person has no POS access.", field="user_id")
+    cred.is_active = is_active
+    cred.save(update_fields=["is_active", "updated_at"])
+    return cred
+
+
+@transaction.atomic
+def unlock_pos_credential(*, user_id, company_id) -> PosCredential:
+    company_id = require_company_id(company_id)
+    cred = get_credential_for_user(user_id=user_id, company_id=company_id)
+    if cred is None:
+        raise AppValidationError("This person has no POS access.", field="user_id")
+    cred.failed_attempts = 0
+    cred.locked_until = None
+    cred.save(update_fields=["failed_attempts", "locked_until", "updated_at"])
+    return cred
+
+
+def _check_grantable(*, actor: User, codenames: set[str]) -> None:
+    unknown = codenames - ALL_POS_CODENAMES
+    if unknown:
+        raise AppValidationError("Waitstaff can only be given POS permissions.", field="permission_codenames")
+    if actor.has_founder_access:
+        return
+    forbidden = codenames - DELEGABLE_WAITER_PERMISSIONS
+    if forbidden:
+        raise AppPermissionDeniedError("Only a founder can grant: " + ", ".join(sorted(forbidden)))
+
+
+@transaction.atomic
+def create_waiter(
+    *,
+    actor: User,
+    company_id,
+    first_name: str,
+    last_name: str,
+    handle: str,
+    pin: str,
+    phone: Optional[str] = None,
+    role_id: Optional[str] = None,
+    permission_codenames: Iterable[str] = (),
+    branch_ids: Optional[Iterable[str]] = None,
+) -> PosCredential:
+    """A staff member who can sign in to the POS only. They are an ordinary company user with
+    `can_login=False` (so the back office is closed to them) plus a name + PIN."""
+    company_id = require_company_id(company_id)
+    codenames = set(permission_codenames)
+    _check_grantable(actor=actor, codenames=codenames)
+    branches = resolve_invite_branches(company_id=company_id, branch_ids=branch_ids)
+    handle = normalize_handle(handle)
+    validate_pin(pin)
+
+    role = None
+    if role_id:
+        role = Role.objects.filter(pk=role_id, company_id=company_id).first()
+        if role is None:
+            raise AppValidationError("Role not found.", field="role_id", )
+        if not actor.has_founder_access:
+            extra = set(role.permissions.values_list("codename", flat=True)) - DELEGABLE_WAITER_PERMISSIONS
+            if extra:
+                raise AppPermissionDeniedError("That role grants permissions only a founder can hand out.")
+
+    user = create_user(
+        # Never shown or used for sign-in: User.email is required, and unique per company.
+        email=f"waiter-{uuid4().hex[:12]}@pos.invalid",
+        first_name=first_name.strip(),
+        last_name=last_name.strip(),
+        phone=phone or None,
+        company=actor.company,
+        can_login=False,
+        is_active=True,
+    )
+    BranchAccess.objects.bulk_create(
+        [BranchAccess(company_id=company_id, branch=b, user=user) for b in branches]
+    )
+    if role is not None:
+        UserRole.objects.create(user=user, role=role)
+    if codenames:
+        set_user_permissions(user_id=str(user.pk), company_id=str(company_id), permission_codenames=codenames)
+    invalidate_user_permissions_cache(user_id=str(user.pk))
+    return create_pos_credential(user_id=user.pk, company_id=company_id, handle=handle, pin=pin)
+-> devices.py ->from __future__ import annotations
+
+from datetime import timedelta
+from typing import Optional
+
+from django.db import transaction
+from django.utils import timezone
+
+from lrb.accounts.selectors.get_user import get_user
+from lrb.branches.models import Branch
+from lrb.core.exceptions import ApplicationError, AppValidationError, ErrorCode
+from lrb.core.tenancy import require_company_id
+from lrb.pos.constants import PAIRING_CODE_TTL_SECONDS
+from lrb.pos.models import PosDevice, PosPairingCode
+from lrb.pos.selectors.pos import get_credential_for_user, get_device, get_pairing_code
+from lrb.pos.tokens import (
+    format_pairing_code,
+    hash_device_token,
+    hash_pairing_code,
+    new_device_token,
+    new_pairing_code,
+)
+
+_BAD_CODE = "That code is wrong or has expired. Ask a manager for a new one."
+
+
+@transaction.atomic
+def create_pairing_code(
+    *, company_id, created_by, branch_id, name: str, mode: str, assigned_user_id: Optional[str] = None
+) -> tuple[PosPairingCode, str]:
+    """Returns (record, code to show). The plain code exists only in this return value."""
+    company_id = require_company_id(company_id)
+    name = (name or "").strip()
+    if not name:
+        raise AppValidationError("Give the device a name, like 'Bar tablet'.", field="name")
+    if mode not in PosDevice.Mode.values:
+        raise AppValidationError("Choose shared terminal or personal phone.", field="mode")
+    branch = Branch.objects.filter(pk=branch_id, company_id=company_id, is_active=True).first()
+    if branch is None:
+        raise AppValidationError("Choose one of your active branches.", field="branch_id")
+    assigned = None
+    if assigned_user_id:
+        if mode != PosDevice.Mode.PERSONAL:
+            raise AppValidationError("Only a personal phone can be assigned to one waiter.", field="assigned_user_id")
+        assigned = get_user(user_id=assigned_user_id, company_id=company_id)
+        if assigned is None or get_credential_for_user(user_id=assigned.pk, company_id=company_id) is None:
+            raise AppValidationError("That person has no POS access yet.", field="assigned_user_id")
+
+    code = new_pairing_code()
+    record = PosPairingCode.objects.create(
+        company_id=company_id,
+        branch=branch,
+        name=name,
+        mode=mode,
+        assigned_user=assigned,
+        created_by=created_by,
+        code_hash=hash_pairing_code(code),
+        expires_at=timezone.now() + timedelta(seconds=PAIRING_CODE_TTL_SECONDS),
+    )
+    return record, format_pairing_code(code)
+
+
+@transaction.atomic
+def pair_device(*, code: str, company_id) -> tuple[PosDevice, str]:
+    """Returns (device, raw token). The raw token goes into an HttpOnly cookie and is never
+    stored: only its keyed hash is."""
+    company_id = require_company_id(company_id)
+    record = get_pairing_code(code=code, company_id=company_id, for_update=True)
+    if record is None or not record.is_usable:
+        raise ApplicationError(message=_BAD_CODE, code=ErrorCode.INVALID_TOKEN)
+    token = new_device_token()
+    device = PosDevice.objects.create(
+        company_id=company_id,
+        branch=record.branch,
+        name=record.name,
+        mode=record.mode,
+        assigned_user=record.assigned_user,
+        token_hash=hash_device_token(token),
+        paired_by=record.created_by,
+    )
+    record.used_at = timezone.now()
+    record.device = device
+    record.save(update_fields=["used_at", "device", "updated_at"])
+    return device, token
+
+
+@transaction.atomic
+def revoke_device(*, device_id, company_id) -> PosDevice:
+    """Takes effect on the device's very next request: every POS call re-checks the device."""
+    company_id = require_company_id(company_id)
+    device = get_device(device_id=device_id, company_id=company_id)
+    if device is None:
+        raise AppValidationError("Device not found.", field="device_id")
+    if device.revoked_at is None:
+        device.revoked_at = timezone.now()
+        device.save(update_fields=["revoked_at", "updated_at"])
+    return device
+->login.py ->from __future__ import annotations
+
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.selectors.list_user_branches import list_user_branches
+from lrb.core.exceptions import AppPermissionDeniedError, AppValidationError, ApplicationError, ErrorCode
+from lrb.core.tenancy import assert_company_active, assert_user_in_current_tenant, require_company_id
+from lrb.pos.models import PosCredential, PosDevice
+from lrb.pos.permissions import permission_for_mode
+from lrb.pos.selectors.pos import get_credential_by_handle
+from lrb.pos.services.pin import burn_dummy_check, invalid_credentials, verify_pin
+from lrb.pos.validators import normalize_handle
+
+
+def pos_login(*, device: PosDevice, handle: str, pin: str) -> PosCredential:
+    """Name + PIN on a paired device. NOT atomic: wrong-PIN counting must survive the raise."""
+    company_id = require_company_id(device.company_id)
+    cred = None
+    try:
+        cred = get_credential_by_handle(handle=normalize_handle(handle), company_id=company_id)
+    except AppValidationError:
+        pass
+    if (
+        cred is None
+        or not cred.is_active
+        or not cred.user.is_active
+        or (device.assigned_user_id and device.assigned_user_id != cred.user_id)
+    ):
+        burn_dummy_check(pin)
+        raise invalid_credentials()
+
+    verify_pin(credential=cred, pin=pin)
+
+    user = cred.user
+    assert_user_in_current_tenant(user)
+    assert_company_active(user)
+    if getattr(user, "is_locked", False):
+        raise ApplicationError(message="This account is locked. Ask a manager.", code=ErrorCode.ACCOUNT_LOCKED)
+    # Past this point the PIN was right, so it is safe to say why access is refused.
+    if not user_has_permission(user=user, codename=permission_for_mode(device.mode)):
+        raise AppPermissionDeniedError("You don't have access to this terminal.")
+    if not list_user_branches(user=user).filter(pk=device.branch_id).exists():
+        raise AppPermissionDeniedError("You aren't assigned to this branch.")
+    return cred
+->pin.py->from __future__ import annotations
+
+import functools
+import math
+from datetime import timedelta
+
+from django.contrib.auth.hashers import check_password, make_password
+from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.exceptions import ApplicationError, ErrorCode
+from lrb.pos.constants import MAX_FAILED_PIN_ATTEMPTS, PIN_LOCK_SECONDS
+from lrb.pos.models import PosCredential
+
+
+def invalid_credentials() -> ApplicationError:
+    return ApplicationError(message="Wrong name or PIN.", code=ErrorCode.INVALID_CREDENTIALS)
+
+
+@functools.cache
+def _dummy_hash() -> str:
+    return make_password("not-a-real-pin")
+
+
+def burn_dummy_check(pin: str) -> None:
+    """Spend the same time a real check would, so 'no such waiter' and 'wrong PIN' cannot be
+    told apart by how long the answer takes."""
+    check_password(pin if isinstance(pin, str) else "", _dummy_hash())
+
+
+def _record_failure(credential: PosCredential) -> None:
+    # Own transaction: this must be saved even though the caller is about to raise.
+    with transaction.atomic():
+        row = PosCredential.objects.select_for_update().get(pk=credential.pk)
+        row.failed_attempts += 1
+        if row.failed_attempts >= MAX_FAILED_PIN_ATTEMPTS:
+            row.locked_until = timezone.now() + timedelta(seconds=PIN_LOCK_SECONDS)
+            row.failed_attempts = 0
+        row.save(update_fields=["failed_attempts", "locked_until", "updated_at"])
+
+
+def verify_pin(*, credential: PosCredential, pin: str) -> None:
+    """Raise unless `pin` is this credential's PIN. Counts failures and locks. NOT atomic on
+    purpose: the failure counter has to survive the exception."""
+    now = timezone.now()
+    if credential.locked_until and credential.locked_until > now:
+        minutes = max(1, math.ceil((credential.locked_until - now).total_seconds() / 60))
+        raise ApplicationError(
+            message=f"Too many wrong PINs. Try again in {minutes} min, or ask a manager to unlock you.",
+            code=ErrorCode.ACCOUNT_LOCKED,
+        )
+    if isinstance(pin, str) and pin.isascii() and pin.isdigit() and check_password(pin, credential.pin_hash):
+        if credential.failed_attempts or credential.locked_until:
+            PosCredential.objects.filter(pk=credential.pk).update(failed_attempts=0, locked_until=None)
+        return
+    _record_failure(credential)
+    raise invalid_credentials()
+->session.py->from __future__ import annotations
+
+from django.utils import timezone
+
+from lrb.pos.constants import (
+    POS_SESSION_SECONDS,
+    SESSION_BRANCH_KEY,
+    SESSION_DEVICE_KEY,
+    SURFACE_KEY,
+    SURFACE_POS,
+)
+from lrb.pos.models import PosDevice
+
+
+def begin_pos_session(*, session, device: PosDevice) -> None:
+    """Call right after django_login(). Marks this session as POS-only: the back office
+    refuses it, and every POS call re-checks that the device is still paired."""
+    session[SURFACE_KEY] = SURFACE_POS
+    session[SESSION_DEVICE_KEY] = str(device.pk)
+    session[SESSION_BRANCH_KEY] = str(device.branch_id)  # from the device, never from the client
+    session.set_expiry(POS_SESSION_SECONDS)
+    PosDevice.objects.filter(pk=device.pk).update(last_seen_at=timezone.now())
+->graphql -> types.py ->from datetime import datetime
+from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.type
+class PosDeviceStatusType:
+    """What an unsigned-in browser may learn about itself. No staff, no IDs of people."""
+    paired: bool
+    device_name: Optional[str] = None
+    mode: Optional[str] = None
+    branch_name: Optional[str] = None
+    assigned_to_name: Optional[str] = None
+
+
+@strawberry.type
+class PosRosterEntryType:
+    handle: str
+    display_name: str
+
+
+@strawberry.type
+class PosSessionType:
+    user_id: strawberry.ID
+    display_name: str
+    handle: str
+    mode: str
+    device_id: strawberry.ID
+    device_name: str
+    branch_id: strawberry.ID
+    branch_name: str
+    permissions: List[str]
+    can_act_for_waiters: bool
+    must_change_pin: bool
+
+
+@strawberry.type
+class PosDeviceType:
+    id: strawberry.ID
+    name: str
+    mode: str
+    branch_id: strawberry.ID
+    branch_name: str
+    assigned_user_id: Optional[strawberry.ID]
+    assigned_user_name: Optional[str]
+    is_active: bool
+    last_seen_at: Optional[datetime]
+    created_at: datetime
+
+
+@strawberry.type
+class PosPairingCodeType:
+    code: str
+    expires_at: datetime
+    name: str
+    mode: str
+
+
+@strawberry.type
+class PosWaiterType:
+    user_id: strawberry.ID
+    first_name: str
+    last_name: str
+    handle: str
+    is_active: bool
+    is_locked: bool
+    locked_until: Optional[datetime]
+    must_change_pin: bool
+    created_at: datetime
+
+
+@strawberry.type
+class PosActingApprovalType:
+    token: str
+    waiter_name: str
+    expires_in_seconds: int
+->inputs.py ->from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.input
+class PairPosDeviceInput:
+    code: str
+
+
+@strawberry.input
+class PosLoginInput:
+    handle: str
+    pin: str
+
+
+@strawberry.input
+class VerifyActingPinInput:
+    handle: str
+    pin: str
+
+
+@strawberry.input
+class ChangePosPinInput:
+    current_pin: str
+    new_pin: str
+
+
+@strawberry.input
+class CreatePosPairingCodeInput:
+    name: str
+    mode: str  # "station" | "personal"
+    branch_id: strawberry.ID
+    assigned_user_id: Optional[strawberry.ID] = None
+
+
+@strawberry.input
+class CreateWaiterInput:
+    first_name: str
+    last_name: str
+    handle: str
+    pin: str
+    phone: Optional[str] = None
+    role_id: Optional[strawberry.ID] = None
+    permission_codenames: Optional[List[str]] = None
+    branch_ids: Optional[List[strawberry.ID]] = None
+
+
+@strawberry.input
+class ResetPosPinInput:
+    user_id: strawberry.ID
+    new_pin: str
+
+
+@strawberry.input
+class SetPosAccessActiveInput:
+    user_id: strawberry.ID
+    is_active: bool
+-> mappers.py ->from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.pos.graphql.types import (
+    PosDeviceStatusType,
+    PosDeviceType,
+    PosSessionType,
+    PosWaiterType,
+)
+from lrb.pos.models import PosCredential, PosDevice
+from lrb.pos.permissions import ALL_POS_CODENAMES, STATION_PERMISSION
+from lrb.pos.selectors.pos import get_credential_for_user
+
+
+def full_name(user) -> str:
+    return f"{user.first_name} {user.last_name}".strip()
+
+
+def device_status(device: PosDevice | None) -> PosDeviceStatusType:
+    if device is None:
+        return PosDeviceStatusType(paired=False)
+    return PosDeviceStatusType(
+        paired=True,
+        device_name=device.name,
+        mode=device.mode,
+        branch_name=device.branch.name,
+        assigned_to_name=full_name(device.assigned_user) if device.assigned_user_id else None,
+    )
+
+
+def pos_session(*, user, device: PosDevice) -> PosSessionType:
+    cred = get_credential_for_user(user_id=user.pk, company_id=user.company_id)
+    # Founders hold every permission implicitly; the POS only needs to know the POS ones.
+    codes = sorted(c for c in ALL_POS_CODENAMES if user_has_permission(user=user, codename=c))
+    return PosSessionType(
+        user_id=str(user.pk),
+        display_name=full_name(user),
+        handle=cred.handle if cred else "",
+        mode=device.mode,
+        device_id=str(device.pk),
+        device_name=device.name,
+        branch_id=str(device.branch_id),
+        branch_name=device.branch.name,
+        permissions=codes,
+        can_act_for_waiters=STATION_PERMISSION in codes,
+        must_change_pin=bool(cred and cred.must_change_pin),
+    )
+
+
+def device_row(device: PosDevice) -> PosDeviceType:
+    return PosDeviceType(
+        id=str(device.pk),
+        name=device.name,
+        mode=device.mode,
+        branch_id=str(device.branch_id),
+        branch_name=device.branch.name,
+        assigned_user_id=str(device.assigned_user_id) if device.assigned_user_id else None,
+        assigned_user_name=full_name(device.assigned_user) if device.assigned_user_id else None,
+        is_active=device.is_active,
+        last_seen_at=device.last_seen_at,
+        created_at=device.created_at,
+    )
+
+
+def waiter_row(cred: PosCredential) -> PosWaiterType:
+    return PosWaiterType(
+        user_id=str(cred.user_id),
+        first_name=cred.user.first_name,
+        last_name=cred.user.last_name,
+        handle=cred.handle,
+        is_active=cred.is_active and cred.user.is_active,
+        is_locked=cred.is_locked,
+        locked_until=cred.locked_until,
+        must_change_pin=cred.must_change_pin,
+        created_at=cred.created_at,
+    )
+->payloads.py->from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+from lrb.pos.graphql.types import (
+    PosActingApprovalType,
+    PosDeviceStatusType,
+    PosPairingCodeType,
+    PosSessionType,
+    PosWaiterType,
+)
+
+
+@strawberry.type
+class PairPosDevicePayload:
+    success: bool
+    status: Optional[PosDeviceStatusType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class PosLoginPayload:
+    success: bool
+    session: Optional[PosSessionType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class PosActingPayload:
+    success: bool
+    approval: Optional[PosActingApprovalType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class PosPairingCodePayload:
+    success: bool
+    pairing: Optional[PosPairingCodeType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class PosWaiterPayload:
+    success: bool
+    waiter: Optional[PosWaiterType] = None
+    errors: Optional[List[MutationError]] = None
+->queries.py-> from typing import List, Optional
+
+import strawberry
+
+from lrb.authorization.decorators import require_permission
+from lrb.core.exceptions import AppPermissionDeniedError
+from lrb.core.tenancy import get_current_tenant
+from lrb.pos.graphql.mappers import device_row, device_status, pos_session, waiter_row
+from lrb.pos.graphql.types import (
+    PosDeviceStatusType,
+    PosDeviceType,
+    PosRosterEntryType,
+    PosSessionType,
+    PosWaiterType,
+)
+from lrb.pos.guards import get_pos_context, require_pos_permission
+from lrb.pos.permissions import PERSONAL_PERMISSION, STATION_PERMISSION
+from lrb.pos.constants import SURFACE_KEY, SURFACE_POS
+from lrb.pos.mappers_roster import roster_entries
+from lrb.pos.selectors.pos import get_device_from_request, list_pos_devices, list_waitstaff
+
+
+@strawberry.type
+class PosQuery:
+    # ---- the paired browser (no sign-in needed) -------------------------------------------
+    @strawberry.field
+    def pos_device_status(self, info: strawberry.Info) -> PosDeviceStatusType:
+        get_current_tenant()
+        return device_status(get_device_from_request(info.context.request))
+
+    @strawberry.field
+    def pos_roster(self, info: strawberry.Info) -> List[PosRosterEntryType]:
+        """Names to tap on the sign-in screen. Only a paired device may see them."""
+        device = get_device_from_request(info.context.request)
+        if device is None:
+            raise AppPermissionDeniedError("This device is not paired.")
+        return roster_entries(device=device)
+
+    # ---- signed-in POS session --------------------------------------------------------------
+    @strawberry.field
+    def pos_session(self, info: strawberry.Info) -> Optional[PosSessionType]:
+        request = info.context.request
+        if not request.user.is_authenticated or request.session.get(SURFACE_KEY) != SURFACE_POS:
+            return None
+        ctx = get_pos_context(info)
+        return pos_session(user=ctx.user, device=ctx.device)
+
+    @strawberry.field
+    @require_pos_permission(STATION_PERMISSION)
+    def pos_acting_roster(self, info: strawberry.Info) -> List[PosRosterEntryType]:
+        """Shared terminal only: the waiters who can post an order under their own PIN."""
+        ctx = get_pos_context(info)
+        if ctx.device.mode != "station":
+            raise AppPermissionDeniedError("This device doesn't post on behalf of other waiters.")
+        return roster_entries(device=ctx.device, permission=PERSONAL_PERMISSION)
+
+    # ---- back office ------------------------------------------------------------------------
+    @strawberry.field
+    @require_permission("pos.manage_devices")
+    def pos_devices(self, info: strawberry.Info, include_revoked: bool = False) -> List[PosDeviceType]:
+        company_id = info.context.request.user.company_id
+        return [device_row(d) for d in list_pos_devices(company_id=company_id, include_revoked=include_revoked)]
+
+    @strawberry.field
+    @require_permission("pos.manage_waitstaff")
+    def pos_waitstaff(self, info: strawberry.Info) -> List[PosWaiterType]:
+        company_id = info.context.request.user.company_id
+        return [waiter_row(c) for c in list_waitstaff(company_id=company_id)]
+->mutations.py ->import strawberry
+from django.contrib.auth import login as django_login, logout as django_logout
+
+from lrb.authorization.decorators import require_permission
+from lrb.core.exceptions import ApplicationError, ErrorCode
+from lrb.core.graphql.errors import format_application_error
+from lrb.core.graphql.payloads import SimpleMutationPayload
+from lrb.core.tenancy import get_current_tenant
+from lrb.pos.constants import ACTING_TTL_SECONDS, DEVICE_COOKIE_MAX_AGE, device_cookie_name
+from lrb.pos.graphql.inputs import (
+    ChangePosPinInput,
+    CreatePosPairingCodeInput,
+    CreateWaiterInput,
+    PairPosDeviceInput,
+    PosLoginInput,
+    ResetPosPinInput,
+    SetPosAccessActiveInput,
+    VerifyActingPinInput,
+)
+from lrb.pos.graphql.mappers import device_status, full_name, pos_session, waiter_row
+from lrb.pos.graphql.payloads import (
+    PairPosDevicePayload,
+    PosActingPayload,
+    PosLoginPayload,
+    PosPairingCodePayload,
+    PosWaiterPayload,
+)
+from lrb.pos.graphql.types import PosActingApprovalType, PosPairingCodeType
+from lrb.pos.guards import get_pos_context
+from lrb.pos.selectors.pos import get_device_from_request
+from lrb.pos.services.acting import verify_acting_pin
+from lrb.pos.services.credentials import (
+    change_own_pin,
+    create_waiter,
+    reset_pos_pin,
+    set_pos_access_active,
+    unlock_pos_credential,
+)
+from lrb.pos.services.devices import create_pairing_code, pair_device, revoke_device
+from lrb.pos.services.login import pos_login
+from lrb.pos.services.session import begin_pos_session
+
+
+def _fail(payload_cls, e: ApplicationError):
+    return payload_cls(success=False, errors=[format_application_error(e)])
+
+
+@strawberry.type
+class PosMutation:
+    # ---- the paired browser -----------------------------------------------------------------
+    @strawberry.mutation
+    def pair_pos_device(self, info: strawberry.Info, input: PairPosDeviceInput) -> PairPosDevicePayload:
+        try:
+            tenant = get_current_tenant()
+            device, token = pair_device(code=input.code, company_id=tenant.pk)
+            request = info.context.request
+            info.context.response.set_cookie(
+                device_cookie_name(),
+                token,
+                max_age=DEVICE_COOKIE_MAX_AGE,
+                httponly=True,  # page scripts can never read the device secret
+                secure=request.is_secure(),
+                samesite="Lax",
+                path="/",
+            )
+            return PairPosDevicePayload(success=True, status=device_status(device))
+        except ApplicationError as e:
+            return _fail(PairPosDevicePayload, e)
+
+    @strawberry.mutation
+    def pos_login(self, info: strawberry.Info, input: PosLoginInput) -> PosLoginPayload:
+        try:
+            request = info.context.request
+            device = get_device_from_request(request)
+            if device is None:
+                raise ApplicationError(
+                    message="This device isn't paired. Ask a manager for a pairing code.",
+                    code=ErrorCode.DEVICE_NOT_PAIRED,
+                )
+            cred = pos_login(device=device, handle=input.handle, pin=input.pin)
+            django_login(request, cred.user)
+            begin_pos_session(session=request.session, device=device)
+            return PosLoginPayload(success=True, session=pos_session(user=cred.user, device=device))
+        except ApplicationError as e:
+            return _fail(PosLoginPayload, e)
+
+    @strawberry.mutation
+    def pos_logout(self, info: strawberry.Info) -> SimpleMutationPayload:
+        # Only the session ends. The device stays paired, so the next waiter can sign in.
+        django_logout(info.context.request)
+        return SimpleMutationPayload(success=True)
+
+    @strawberry.mutation
+    def verify_acting_pin(self, info: strawberry.Info, input: VerifyActingPinInput) -> PosActingPayload:
+        try:
+            ctx = get_pos_context(info)
+            token, waiter = verify_acting_pin(
+                session_key=info.context.request.session.session_key or "",
+                operator=ctx.user,
+                device=ctx.device,
+                handle=input.handle,
+                pin=input.pin,
+            )
+            return PosActingPayload(
+                success=True,
+                approval=PosActingApprovalType(
+                    token=token, waiter_name=full_name(waiter), expires_in_seconds=ACTING_TTL_SECONDS
+                ),
+            )
+        except ApplicationError as e:
+            return _fail(PosActingPayload, e)
+
+    @strawberry.mutation
+    def change_pos_pin(self, info: strawberry.Info, input: ChangePosPinInput) -> PosLoginPayload:
+        try:
+            ctx = get_pos_context(info)
+            change_own_pin(user=ctx.user, current_pin=input.current_pin, new_pin=input.new_pin)
+            return PosLoginPayload(success=True, session=pos_session(user=ctx.user, device=ctx.device))
+        except ApplicationError as e:
+            return _fail(PosLoginPayload, e)
+
+    # ---- back office ------------------------------------------------------------------------
+    @strawberry.mutation
+    @require_permission("pos.manage_devices")
+    def create_pos_pairing_code(self, info: strawberry.Info, input: CreatePosPairingCodeInput) -> PosPairingCodePayload:
+        try:
+            user = info.context.request.user
+            record, code = create_pairing_code(
+                company_id=user.company_id,
+                created_by=user,
+                branch_id=input.branch_id,
+                name=input.name,
+                mode=input.mode,
+                assigned_user_id=input.assigned_user_id,
+            )
+            return PosPairingCodePayload(
+                success=True,
+                pairing=PosPairingCodeType(code=code, expires_at=record.expires_at, name=record.name, mode=record.mode),
+            )
+        except ApplicationError as e:
+            return _fail(PosPairingCodePayload, e)
+
+    @strawberry.mutation
+    @require_permission("pos.manage_devices")
+    def revoke_pos_device(self, info: strawberry.Info, device_id: strawberry.ID) -> SimpleMutationPayload:
+        try:
+            revoke_device(device_id=device_id, company_id=info.context.request.user.company_id)
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return _fail(SimpleMutationPayload, e)
+
+    @strawberry.mutation
+    @require_permission("pos.manage_waitstaff")
+    def create_waiter(self, info: strawberry.Info, input: CreateWaiterInput) -> PosWaiterPayload:
+        try:
+            actor = info.context.request.user
+            cred = create_waiter(
+                actor=actor,
+                company_id=actor.company_id,
+                first_name=input.first_name,
+                last_name=input.last_name,
+                handle=input.handle,
+                pin=input.pin,
+                phone=input.phone,
+                role_id=input.role_id,
+                permission_codenames=input.permission_codenames or [],
+                branch_ids=input.branch_ids,
+            )
+            return PosWaiterPayload(success=True, waiter=waiter_row(cred))
+        except ApplicationError as e:
+            return _fail(PosWaiterPayload, e)
+
+    @strawberry.mutation
+    @require_permission("pos.manage_waitstaff")
+    def reset_pos_pin(self, info: strawberry.Info, input: ResetPosPinInput) -> PosWaiterPayload:
+        try:
+            cred = reset_pos_pin(
+                user_id=input.user_id, company_id=info.context.request.user.company_id, new_pin=input.new_pin
+            )
+            return PosWaiterPayload(success=True, waiter=waiter_row(cred))
+        except ApplicationError as e:
+            return _fail(PosWaiterPayload, e)
+
+    @strawberry.mutation
+    @require_permission("pos.manage_waitstaff")
+    def unlock_pos_credential(self, info: strawberry.Info, user_id: strawberry.ID) -> PosWaiterPayload:
+        try:
+            cred = unlock_pos_credential(user_id=user_id, company_id=info.context.request.user.company_id)
+            return PosWaiterPayload(success=True, waiter=waiter_row(cred))
+        except ApplicationError as e:
+            return _fail(PosWaiterPayload, e)
+
+    @strawberry.mutation
+    @require_permission("pos.manage_waitstaff")
+    def set_pos_access_active(self, info: strawberry.Info, input: SetPosAccessActiveInput) -> PosWaiterPayload:
+        try:
+            cred = set_pos_access_active(
+                user_id=input.user_id, company_id=info.context.request.user.company_id, is_active=input.is_active
+            )
+            return PosWaiterPayload(success=True, waiter=waiter_row(cred))
+        except ApplicationError as e:
+            return _fail(PosWaiterPayload, e)
 
 

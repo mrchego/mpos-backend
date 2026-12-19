@@ -19,7 +19,8 @@ from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
 from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
-
+from lrb.pos.graphql.queries import PosQuery
+from lrb.pos.graphql.mutations import PosMutation
 
 @strawberry.type
 class Query(
@@ -34,6 +35,7 @@ class Query(
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
+    PosQuery,
 ):
     pass
 
@@ -45,7 +47,8 @@ class Mutation(
     AuthMutation,
     StaffMutation,
     BranchMutation,
-    ProductMutation
+    ProductMutation,
+    PosMutation,
 ):
     pass
 

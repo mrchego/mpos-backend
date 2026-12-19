@@ -47,6 +47,8 @@ def register_company(
         report_delivery_time=report_delivery_time,
     )
     with tenant_context(company):
+        from lrb.company.services.lookup_keys import sync_company_lookup_keys
+        sync_company_lookup_keys(company=company)
         admin = create_user(
             email=admin_email,
             first_name=admin_first_name,

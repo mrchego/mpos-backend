@@ -100,6 +100,7 @@ TENANT_APPS = [
     "lrb.branches.apps.BranchesConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
+    "lrb.pos.apps.PosConfig",
     # add lrb.categories / lrb.orders here when you install them
 ]
 

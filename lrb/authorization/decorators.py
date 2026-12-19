@@ -3,12 +3,14 @@ from functools import wraps
 from lrb.authorization.selectors.user_has_permission import user_has_permission
 from lrb.core.exceptions import AppPermissionDeniedError
 from lrb.core.tenancy import assert_company_active
-
+from lrb.pos.constants import SURFACE_KEY, SURFACE_POS
 
 def _tenant_user(info):
     user = info.context.request.user
     if not user.is_authenticated:
         raise AppPermissionDeniedError("Authentication required.")
+    if info.context.request.session.get(SURFACE_KEY) == SURFACE_POS:
+        raise AppPermissionDeniedError("This is a point-of-sale session. Sign in to the back office to do that.")
     if not user.company_id:
         raise AppPermissionDeniedError("No company context.")
     assert_company_active(user)

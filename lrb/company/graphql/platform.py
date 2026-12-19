@@ -2,7 +2,7 @@
 from typing import List
 
 import strawberry
-
+from lrb.company.graphql.pos_lookup import PosLookupQuery
 from lrb.company.graphql.business_categories import (
     BusinessCategoryChoice,
     business_category_choices,
@@ -18,7 +18,7 @@ from lrb.core.graphql.errors import format_application_error
 
 
 @strawberry.type
-class PlatformQuery:
+class PlatformQuery(PosLookupQuery):
     @strawberry.field
     def workspace_available(self, slug: str) -> bool:
         return is_slug_available(slug=slug)
