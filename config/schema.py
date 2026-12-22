@@ -12,6 +12,8 @@ from lrb.core.graphql.money import MoneyQuery
 from lrb.dashboard.graphql.queries import DashboardQuery
 from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
+from lrb.inventory.graphql.mutations import InventoryMutation
+from lrb.inventory.graphql.queries import InventoryQuery
 from lrb.products.graphql.mutations import ProductMutation
 from lrb.products.graphql.queries import ProductQuery
 from lrb.staff.graphql.mutations import StaffMutation
@@ -22,6 +24,8 @@ from lrb.core.graphql.phone import PhoneQuery
 from lrb.pos.graphql.queries import PosQuery
 from lrb.pos.graphql.mutations import PosMutation
 
+
+
 @strawberry.type
 class Query(
     UserQuery,
@@ -31,6 +35,7 @@ class Query(
     SessionQuery,
     StaffQuery,
     BranchQuery,
+    InventoryQuery,
     ProductQuery,
     TimeQuery,
     MoneyQuery,
@@ -47,6 +52,7 @@ class Mutation(
     AuthMutation,
     StaffMutation,
     BranchMutation,
+    InventoryMutation,
     ProductMutation,
     PosMutation,
 ):

@@ -98,10 +98,10 @@ TENANT_APPS = [
     "lrb.identity.apps.IdentityConfig",
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
+    "lrb.inventory.apps.InventoryConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
-    # add lrb.categories / lrb.orders here when you install them
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps

@@ -18,6 +18,17 @@ public = Tenant.objects.get(schema_name="public")
 Domain.objects.get_or_create(domain="localhost", defaults={"tenant": public, "is_primary": True})
 Domain.objects.get_or_create(domain="public.localhost", defaults={"tenant": public, "is_primary": False}) 
 
+
+docker compose -f docker-compose.local.yml run --rm django python manage.py shell -c "from django.core.management import call_command; from django_tenants.utils import get_tenant_model, schema_context; [ (print(t.schema_name), schema_context(t.schema_name).__enter__(), call_command('sync_permissions')) for t in get_tenant_model().objects.exclude(schema_name='public') ]"
+
+
+from django.core.management import call_command
+from django_tenants.utils import get_tenant_model, schema_context
+
+for t in get_tenant_model().objects.exclude(schema_name="public"):
+    with schema_context(t.schema_name):
+        print("syncing", t.schema_name)
+        call_command("sync_permissions")
                                                                                                
 docker compose -f docker-compose.local.yml run --rm django python manage.py makemigrations
 docker compose -f docker-compose.local.yml run --rm django python manage.py migrate_schemas --shared

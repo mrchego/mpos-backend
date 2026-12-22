@@ -4,7 +4,152 @@
 CORE APP
 
 --------------------------------------------------------------------------------------------
-view.py -> from django.http import JsonResponse
+->quantity.py -> """Quantities and unit costs: the two number shapes stock needs that money does not.
+
+MoneyField (3 places, max 14 digits) is right for prices and totals but wrong for stock:
+- a quantity like 0.25 kg needs 3 places, and
+- a unit cost like KES 0.12 per ml must NOT be rounded to 2 places, or 400 ml of milk is
+  costed at 40 or 48 instead of 48.00 -> we keep 6 places on costs and only round when
+  a line TOTAL is computed.
+
+Same rule as validate_money_amount: refuse bad input, never silently round the client's value.
+"""
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+from lrb.core.exceptions import AppValidationError
+
+QUANTITY_MAX_DIGITS = 14
+QUANTITY_PLACES = 3
+UNIT_COST_MAX_DIGITS = 18
+UNIT_COST_PLACES = 6
+
+_QUANTUM_QTY = Decimal(1).scaleb(-QUANTITY_PLACES)
+_QUANTUM_COST = Decimal(1).scaleb(-UNIT_COST_PLACES)
+_MAX_QTY = Decimal(10) ** (QUANTITY_MAX_DIGITS - QUANTITY_PLACES)
+_MAX_COST = Decimal(10) ** (UNIT_COST_MAX_DIGITS - UNIT_COST_PLACES)
+
+
+def _clean(value, *, field: str, label: str) -> Decimal:
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        raise AppValidationError(message=f"Enter a valid {label}.", field=field)
+    if not number.is_finite():  # NaN / Infinity would crash comparisons -> HTTP 500
+        raise AppValidationError(message=f"Enter a valid {label}.", field=field)
+    return number
+
+
+def _places(number: Decimal) -> int:
+    return max(0, -number.normalize().as_tuple().exponent)  # type: ignore[operator]
+
+
+def quantize_quantity(value: Decimal) -> Decimal:
+    return value.quantize(_QUANTUM_QTY, rounding=ROUND_HALF_UP)
+
+
+def quantize_unit_cost(value: Decimal) -> Decimal:
+    return value.quantize(_QUANTUM_COST, rounding=ROUND_HALF_UP)
+
+
+def validate_quantity(
+    *, value, field: str = "quantity", allow_zero: bool = False
+) -> Decimal:
+    number = _clean(value, field=field, label="quantity")
+    if number < 0:
+        raise AppValidationError(message="Quantity cannot be negative.", field=field)
+    if number == 0 and not allow_zero:
+        raise AppValidationError(
+            message="Quantity must be greater than zero.", field=field
+        )
+    if number >= _MAX_QTY:
+        raise AppValidationError(message="Quantity is too large.", field=field)
+    if _places(number) > QUANTITY_PLACES:
+        raise AppValidationError(
+            message=f"Quantity allows at most {QUANTITY_PLACES} decimal places.",
+            field=field,
+        )
+    return quantize_quantity(number)
+
+
+def validate_unit_cost(*, value, field: str = "unit_cost") -> Decimal:
+    number = _clean(value, field=field, label="cost")
+    if number < 0:
+        raise AppValidationError(message="Cost cannot be negative.", field=field)
+    if number >= _MAX_COST:
+        raise AppValidationError(message="Cost is too large.", field=field)
+    if _places(number) > UNIT_COST_PLACES:
+        raise AppValidationError(
+            message=f"Cost allows at most {UNIT_COST_PLACES} decimal places.",
+            field=field,
+        )
+    return quantize_unit_cost(number)
+ -> units.py -> """Units of measure, shared by inventory now and by recipes / purchasing later.
+
+Why a fixed list and not free text (the old screen's "Uom" box): a recipe that says
+"400 ml milk" can only be deducted from stock kept in litres if the system KNOWS
+1 l = 1000 ml. Free text ("ltr", "Litre", "L") makes that impossible.
+
+Every unit belongs to a dimension (count / mass / volume) and has a factor to that
+dimension's base unit. Conversion is only allowed inside one dimension: grams <-> kilograms
+yes, grams <-> millilitres no (that needs a per-material density, a later feature).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+
+from lrb.core.exceptions import AppValidationError
+
+
+class Dimension(str, Enum):
+    COUNT = "count"
+    MASS = "mass"
+    VOLUME = "volume"
+
+
+@dataclass(frozen=True)
+class Unit:
+    code: str
+    label: str
+    dimension: Dimension
+    to_base: Decimal  # how many BASE units one of this unit is
+
+
+UNITS: dict[str, Unit] = {
+    u.code: u
+    for u in (
+        Unit("pcs", "Pieces", Dimension.COUNT, Decimal(1)),
+        Unit("g", "Grams", Dimension.MASS, Decimal(1)),
+        Unit("kg", "Kilograms", Dimension.MASS, Decimal(1000)),
+        Unit("ml", "Millilitres", Dimension.VOLUME, Decimal(1)),
+        Unit("l", "Litres", Dimension.VOLUME, Decimal(1000)),
+    )
+}
+
+UNIT_CHOICES = [(u.code, u.label) for u in UNITS.values()]
+MAX_UNIT_CODE_LENGTH = max(len(code) for code in UNITS)
+
+
+def get_unit(code: str, *, field: str = "unit") -> Unit:
+    unit = UNITS.get((code or "").strip())
+    if unit is None:
+        raise AppValidationError(message="Choose a valid unit of measure.", field=field)
+    return unit
+
+
+def convert_quantity(quantity: Decimal, *, from_unit: str, to_unit: str) -> Decimal:
+    """Exact conversion (no rounding: the caller decides where to round)."""
+    source, target = get_unit(from_unit), get_unit(to_unit)
+    if source.dimension is not target.dimension:
+        raise AppValidationError(
+            message=f"Cannot convert {source.label.lower()} to {target.label.lower()}.",
+            field="unit",
+        )
+    return quantity * source.to_base / target.to_base
+ ->view.py -> from django.http import JsonResponse
 
 
 def forbidden(request, exception=None):
@@ -2671,7 +2816,12 @@ class BaseModel(UUIDMixin, TimeStampedMixin, models.Model):
         -> fields.py -> from django.db import models
 
 from lrb.core.money.currencies import MONEY_DECIMAL_PLACES, MONEY_MAX_DIGITS
-
+from lrb.core.quantity import (
+    QUANTITY_MAX_DIGITS,
+    QUANTITY_PLACES,
+    UNIT_COST_MAX_DIGITS,
+    UNIT_COST_PLACES,
+)
 
 def MoneyField(**kwargs) -> models.DecimalField:
     """The one way to declare a money column: price = MoneyField().
@@ -2683,6 +2833,21 @@ def MoneyField(**kwargs) -> models.DecimalField:
     return models.DecimalField(
         max_digits=MONEY_MAX_DIGITS, decimal_places=MONEY_DECIMAL_PLACES, **kwargs
     )
+
+def QuantityField(**kwargs) -> models.DecimalField:
+    """Stock quantities: price of nothing, count of everything. 3 places (0.250 kg)."""
+    return models.DecimalField(
+        max_digits=QUANTITY_MAX_DIGITS, decimal_places=QUANTITY_PLACES, **kwargs
+    )
+
+
+def UnitCostField(**kwargs) -> models.DecimalField:
+    """Cost PER UNIT of stock (KES per ml). 6 places so 0.12/ml is not rounded away.
+    Every app that adds one must also call register_money_usage (currency switch)."""
+    return models.DecimalField(
+        max_digits=UNIT_COST_MAX_DIGITS, decimal_places=UNIT_COST_PLACES, **kwargs
+    )
+
 -> mixins.py -> import uuid
 from django.db import models
 from django.utils import timezone
@@ -4257,6 +4422,7 @@ TENANT_APPS = [
     "lrb.identity.apps.IdentityConfig",
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
+    "lrb.inventory.apps.InventoryConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
@@ -6434,9 +6600,10 @@ class UserMutation:
 AUTHORIZATION APP
 
 --------------------------------------------------------------------------------------------
-permissions.py -> from lrb.products.permissions import PERMISSION_REGISTRY as PRODUCTS_PERMISSIONS
+permissions.py ->from lrb.products.permissions import PERMISSION_REGISTRY as PRODUCTS_PERMISSIONS
 from lrb.pos.permissions import PERMISSION_REGISTRY as POS_PERMISSIONS
-PERMISSION_REGISTRY = [*PRODUCTS_PERMISSIONS, *POS_PERMISSIONS]->  decorators.py -> from functools import wraps
+from lrb.inventory.permissions import PERMISSION_REGISTRY as INVENTORY_PERMISSIONS
+PERMISSION_REGISTRY = [*PRODUCTS_PERMISSIONS, *POS_PERMISSIONS,*INVENTORY_PERMISSIONS]->  decorators.py -> from functools import wraps
 
 from lrb.authorization.selectors.user_has_permission import user_has_permission
 from lrb.core.exceptions import AppPermissionDeniedError
@@ -12581,6 +12748,8 @@ from lrb.core.graphql.money import MoneyQuery
 from lrb.dashboard.graphql.queries import DashboardQuery
 from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
+from lrb.inventory.graphql.mutations import InventoryMutation
+from lrb.inventory.graphql.queries import InventoryQuery
 from lrb.products.graphql.mutations import ProductMutation
 from lrb.products.graphql.queries import ProductQuery
 from lrb.staff.graphql.mutations import StaffMutation
@@ -12600,6 +12769,7 @@ class Query(
     SessionQuery,
     StaffQuery,
     BranchQuery,
+    InventoryQuery,
     ProductQuery,
     TimeQuery,
     MoneyQuery,
@@ -12616,6 +12786,7 @@ class Mutation(
     AuthMutation,
     StaffMutation,
     BranchMutation,
+    InventoryMutation,
     ProductMutation,
     PosMutation,
 ):
@@ -14152,3 +14323,1799 @@ class PosMutation:
             return _fail(PosWaiterPayload, e)
 
 
+--------------------------------------------------------------------------------------------
+
+INVENTORY APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+from django.db.models.functions import Lower
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import QuantityField, UnitCostField
+from lrb.core.units import MAX_UNIT_CODE_LENGTH, UNIT_CHOICES
+
+
+class StockItemKind(models.TextChoices):
+    RAW_MATERIAL = "raw_material", "Raw material"
+    PRODUCT = "product", "Product"  # used when stocked products join the ledger
+
+
+class MovementType(models.TextChoices):
+    # in (quantity > 0)
+    OPENING = "opening", "Opening stock"
+    PURCHASE = "purchase", "Purchase"
+    ADDITION = "addition", "Manual addition"
+    TRANSFER_IN = "transfer_in", "Transfer in"
+    # out (quantity < 0)
+    USAGE = "usage", "Usage (sales / production)"
+    SUBTRACTION = "subtraction", "Manual subtraction"
+    WASTAGE = "wastage", "Wastage"
+    TRANSFER_OUT = "transfer_out", "Transfer out"
+    # undoes an earlier movement; direction is the opposite of the one it reverses
+    REVERSAL = "reversal", "Reversal"
+
+
+INBOUND_TYPES = frozenset(
+    {
+        MovementType.OPENING,
+        MovementType.PURCHASE,
+        MovementType.ADDITION,
+        MovementType.TRANSFER_IN,
+    }
+)
+OUTBOUND_TYPES = frozenset(
+    {
+        MovementType.USAGE,
+        MovementType.SUBTRACTION,
+        MovementType.WASTAGE,
+        MovementType.TRANSFER_OUT,
+    }
+)
+
+
+class RawMaterialCategory(BaseModel):
+    """Company-wide (like staff), unlike raw materials which belong to one branch."""
+
+    company = models.ForeignKey(
+        "company.Company",
+        on_delete=models.CASCADE,
+        related_name="raw_material_categories",
+    )
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name_plural = "raw material categories"
+        constraints = [
+            models.UniqueConstraint(
+                Lower("name"), "company", name="unique_rm_category_name_per_company"
+            )
+        ]
+
+    def __str__(self):
+        return self.name
+
+
+class StockItem(BaseModel):
+    """The one thing in the system that HOLDS a quantity, in one branch.
+
+    RawMaterial points at one (today); Product will too (when it is stocked or made from a
+    recipe). Everything that moves stock - purchases, usage, wastage, transfers, stock takes -
+    talks to StockItem and StockMovement only, so that logic is written once.
+
+    quantity_on_hand / average_cost are a cache of the ledger, kept exact because they are
+    changed ONLY by services.post_stock_movement while this row is locked.
+    """
+
+    company = models.ForeignKey(
+        "company.Company", on_delete=models.CASCADE, related_name="stock_items"
+    )
+    branch = models.ForeignKey(
+        "branches.Branch", on_delete=models.PROTECT, related_name="stock_items"
+    )
+    kind = models.CharField(max_length=20, choices=StockItemKind.choices)
+    unit = models.CharField(max_length=MAX_UNIT_CODE_LENGTH, choices=UNIT_CHOICES)
+    quantity_on_hand = QuantityField(default=0)
+    average_cost = UnitCostField(default=0)  # weighted average, per `unit`
+
+    class Meta:
+        indexes = [models.Index(fields=["branch", "kind"], name="stockitem_branch_kind_idx")]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(average_cost__gte=0), name="stockitem_average_cost_gte_0"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.kind} {self.pk} ({self.quantity_on_hand} {self.unit})"
+
+
+class RawMaterial(BaseModel):
+    company = models.ForeignKey(
+        "company.Company", on_delete=models.CASCADE, related_name="raw_materials"
+    )
+    # Same rule as Product: one branch each; branches are deactivated, never deleted.
+    branch = models.ForeignKey(
+        "branches.Branch", on_delete=models.PROTECT, related_name="raw_materials"
+    )
+    name = models.CharField(max_length=255)
+    code = models.CharField(max_length=100)
+    category = models.ForeignKey(
+        RawMaterialCategory,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="raw_materials",
+    )
+    stock_item = models.OneToOneField(
+        StockItem, on_delete=models.PROTECT, related_name="raw_material"
+    )
+    # The price we EXPECT to pay per unit (pre-fills purchases). What stock is actually
+    # worth is StockItem.average_cost, which comes from what we really paid.
+    buying_price = UnitCostField(default=0)
+    reorder_level = QuantityField(default=0)  # 0 = no alert
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["branch", "code"], name="unique_raw_material_code_per_branch"
+            ),
+            models.UniqueConstraint(
+                Lower("name"), "branch", name="unique_raw_material_name_per_branch"
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["branch", "is_active"], name="rawmaterial_branch_active_idx")
+        ]
+
+    @property
+    def unit(self) -> str:
+        return self.stock_item.unit
+
+    def __str__(self):
+        return f"{self.name} ({self.code})"
+
+
+class StockMovement(BaseModel):
+    """The ledger. Append-only: a mistake is fixed by a REVERSAL row, never by an edit.
+
+    quantity is SIGNED (+ in, - out). unit_cost is the cost per unit AT THAT MOMENT, so a
+    sale's cost of goods is frozen even when prices change later. quantity_after is the
+    running balance, which lets us answer "what was in stock on 5 Nov?" without replaying.
+    """
+
+    company = models.ForeignKey(
+        "company.Company", on_delete=models.CASCADE, related_name="stock_movements"
+    )
+    branch = models.ForeignKey(
+        "branches.Branch", on_delete=models.PROTECT, related_name="stock_movements"
+    )
+    stock_item = models.ForeignKey(
+        StockItem, on_delete=models.PROTECT, related_name="movements"
+    )
+    movement_type = models.CharField(max_length=20, choices=MovementType.choices)
+    quantity = QuantityField()
+    unit_cost = UnitCostField()
+    quantity_after = QuantityField()
+    occurred_at = models.DateTimeField()  # business time; created_at is when it was typed in
+    # What caused it, without a GenericForeignKey: ("purchase", <uuid>), ("order", <uuid>) ...
+    reference_type = models.CharField(max_length=40, blank=True, default="")
+    reference_id = models.UUIDField(null=True, blank=True)
+    note = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    reverses = models.OneToOneField(
+        "self",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="reversed_by",
+    )
+
+    class Meta:
+        ordering = ["-occurred_at", "-created_at"]
+        indexes = [
+            models.Index(fields=["stock_item", "occurred_at"], name="stockmove_item_time_idx"),
+            models.Index(
+                fields=["branch", "movement_type", "occurred_at"],
+                name="stockmove_branch_type_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(quantity=0), name="stockmovement_quantity_not_zero"
+            ),
+            # The sign must match the type. REVERSAL is the one type that may go either way.
+            models.CheckConstraint(
+                condition=(
+                    Q(movement_type__in=[t.value for t in INBOUND_TYPES], quantity__gt=0)
+                    | Q(movement_type__in=[t.value for t in OUTBOUND_TYPES], quantity__lt=0)
+                    | Q(movement_type=MovementType.REVERSAL.value, reverses__isnull=False)
+                ),
+                name="stockmovement_sign_matches_type",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise BusinessRuleViolationError(
+                message="Stock movements cannot be edited. Post a reversal instead."
+            )
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise BusinessRuleViolationError(
+            message="Stock movements cannot be deleted. Post a reversal instead."
+        )
+
+    def __str__(self):
+        return f"{self.movement_type} {self.quantity} ({self.stock_item_id})"
+-> permissions.py -> # (codename, label, category). Roles are admin-defined collections of these; no role name
+# is ever hardcoded anywhere in the inventory code.
+PERMISSION_REGISTRY = [
+    ("inventory.view_rawmaterial", "Can view raw materials", "inventory"),
+    ("inventory.add_rawmaterial", "Can create raw materials", "inventory"),
+    ("inventory.change_rawmaterial", "Can edit raw materials", "inventory"),
+    ("inventory.delete_rawmaterial", "Can delete raw materials", "inventory"),
+    ("inventory.manage_categories", "Can manage raw material categories", "inventory"),
+    ("inventory.view_stock", "Can view stock movements and inventory reports", "inventory"),
+    ("inventory.adjust_stock", "Can add or remove stock manually", "inventory"),
+    ("inventory.record_wastage", "Can record wastage, spoilage and breakages", "inventory"),
+    ("inventory.reverse_movement", "Can reverse a stock movement", "inventory"),
+]
+-> signals.py ->  """Keep the per-branch stock summary fresh the moment stock or a material changes."""
+from django.db.models.signals import post_delete, post_save
+
+from lrb.core.cache.invalidation import invalidate_policy
+from lrb.inventory.cache_policies import STOCK_SUMMARY
+
+
+def _clear_branch_stock_summary(sender, instance, **kwargs):
+    if kwargs.get("raw") or not instance.company_id or not instance.branch_id:
+        return
+    invalidate_policy(
+        policy=STOCK_SUMMARY,
+        company_id=str(instance.company_id),
+        params={"branch_id": str(instance.branch_id)},
+    )
+
+
+def connect():
+    from lrb.inventory.models import RawMaterial, StockItem
+
+    for model in (StockItem, RawMaterial):
+        label = model.__name__.lower()
+        post_save.connect(
+            _clear_branch_stock_summary, sender=model, weak=False,
+            dispatch_uid=f"inventory-stock-summary-save-{label}",
+        )
+        post_delete.connect(
+            _clear_branch_stock_summary, sender=model, weak=False,
+            dispatch_uid=f"inventory-stock-summary-delete-{label}",
+        )
+ -> costing.py -> """Pure stock-costing maths. No database, no Django: easy to test, easy to trust."""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from lrb.core.quantity import quantize_unit_cost
+
+
+def weighted_average_cost(
+    *,
+    on_hand: Decimal,
+    average_cost: Decimal,
+    incoming_quantity: Decimal,
+    incoming_cost: Decimal,
+) -> Decimal:
+    """New average cost after receiving stock.
+
+    (stock we hold x its average + stock arriving x its cost) / total stock.
+    If we hold nothing (or are negative after an oversell) the old average means nothing,
+    so the new average is simply the incoming cost.
+    """
+    if on_hand <= 0:
+        return quantize_unit_cost(incoming_cost)
+    total_value = on_hand * average_cost + incoming_quantity * incoming_cost
+    return quantize_unit_cost(total_value / (on_hand + incoming_quantity))
+-> cache_policies.py -> from lrb.core.cache import CachePolicy, Consistency, register_policy
+
+# Stock moves with every sale, so this is allowed to be a little stale but is cleared the
+# moment any StockItem or RawMaterial in the branch changes (see signals.py). The TTL is
+# only the safety net. The numbers that must be exact - quantity_on_hand, average_cost -
+# are NOT read from here: they live on StockItem and are always current.
+STOCK_SUMMARY = register_policy(
+    CachePolicy(
+        name="inventory.stock_summary",
+        owner="inventory",
+        consistency=Consistency.BOUNDED_STALE,
+        ttl=60,
+        stale_ttl=300,
+        description="Per-branch raw material count, low-stock count and stock value.",
+        loader="lrb.inventory.selectors.get_stock_summary.get_stock_summary",
+    )
+)
+ -> apps.py-> from django.apps import AppConfig
+from django.utils.translation import gettext_lazy as _
+
+
+class InventoryConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.inventory"
+    label = "inventory"
+    verbose_name = _("Inventory")
+
+    def ready(self):
+        from lrb.core.money.usage import register_money_usage
+        from lrb.inventory import signals
+        from lrb.inventory.models import StockItem
+        from lrb.inventory.services.convert_inventory_costs import convert_inventory_costs
+
+        signals.connect()
+
+        # Costs are money too: switching the company currency must convert them.
+        register_money_usage(
+            name="inventory",
+            has_data=lambda *, company: StockItem.objects.filter(company=company).exists(),
+            convert=convert_inventory_costs,
+        )
+ -> admin.py ->  from django.contrib import admin
+
+from lrb.core.admin import BaseModelAdmin
+from lrb.inventory.models import (
+    RawMaterial,
+    RawMaterialCategory,
+    StockItem,
+    StockMovement,
+)
+
+
+@admin.register(RawMaterialCategory)
+class RawMaterialCategoryAdmin(BaseModelAdmin):
+    list_display = ["name", "company", "created_at"]
+    search_fields = ["name"]
+
+
+@admin.register(RawMaterial)
+class RawMaterialAdmin(BaseModelAdmin):
+    list_display = ["name", "code", "branch", "company", "buying_price", "is_active"]
+    list_filter = ["is_active", "company", "branch"]
+    search_fields = ["name", "code"]
+
+
+@admin.register(StockItem)
+class StockItemAdmin(BaseModelAdmin):
+    list_display = ["id", "kind", "branch", "unit", "quantity_on_hand", "average_cost"]
+    list_filter = ["kind", "branch"]
+
+
+@admin.register(StockMovement)
+class StockMovementAdmin(BaseModelAdmin):
+    """Read-only: the ledger is append-only, so the admin may look but never touch."""
+
+    list_display = ["occurred_at", "movement_type", "quantity", "unit_cost", "stock_item", "branch"]
+    list_filter = ["movement_type", "branch"]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+ -> selectors ->  cached_stock_summary.py ->  from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.cache import cached_read
+from lrb.inventory.cache_policies import STOCK_SUMMARY
+
+
+def get_cached_stock_summary(*, company_id: str, branch_id: str) -> dict:
+    # Per (company, branch), like the dashboard product stats: branch A's numbers can never
+    # be served to branch B.
+    branch_id = require_branch_id(branch_id)
+    return cached_read(policy=STOCK_SUMMARY, company_id=company_id, params={"branch_id": branch_id})
+ -> get_inventory_report.py -> """Opening / purchases / additions / subtractions / usage / closing, per raw material.
+
+One query. Everything is derived from the ledger, so this report can never disagree with
+the stock screen - they read the same rows.
+
+    opening + purchases + additions - subtractions - usage = closing
+
+A REVERSAL is counted under the type it undoes (a voided sale takes its quantity back out
+of "usage"), which is why every sum below goes through _net().
+"""
+from decimal import Decimal
+from typing import Optional
+
+from django.db.models import DecimalField, Q, Sum, Value
+from django.db.models.functions import Coalesce
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import DateRange, to_utc_bounds
+from lrb.core.quantity import quantize_quantity
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import MovementType as T
+from lrb.inventory.models import RawMaterial
+
+_QTY = DecimalField(max_digits=20, decimal_places=3)
+_ZERO = Value(Decimal("0"), output_field=_QTY)
+
+_PURCHASES = (T.PURCHASE,)
+_ADDITIONS = (T.ADDITION, T.OPENING, T.TRANSFER_IN)
+_SUBTRACTIONS = (T.SUBTRACTION, T.WASTAGE, T.TRANSFER_OUT)
+_USAGE = (T.USAGE,)
+
+
+def _is(types) -> Q:
+    values = [t.value for t in types]
+    return Q(stock_item__movements__movement_type__in=values) | Q(
+        stock_item__movements__movement_type=T.REVERSAL.value,
+        stock_item__movements__reverses__movement_type__in=values,
+    )
+
+
+def _net(condition: Q) -> Coalesce:
+    return Coalesce(Sum("stock_item__movements__quantity", filter=condition), _ZERO, output_field=_QTY)
+
+
+def get_inventory_report(
+    *, company_id: str, branch_id: str, period: Optional[DateRange] = None
+) -> list[dict]:
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    start, end = to_utc_bounds(period, tz=None) if period else (None, None)
+
+    in_range = Q()
+    if start:
+        in_range &= Q(stock_item__movements__occurred_at__gte=start)
+    if end:
+        in_range &= Q(stock_item__movements__occurred_at__lt=end)
+    after_end = Q(stock_item__movements__occurred_at__gte=end) if end else Q(pk__in=[])
+
+    rows = (
+        RawMaterial.objects.select_related("stock_item", "category")
+        .filter(company_id=company_id, branch_id=branch_id)
+        .annotate(
+            r_purchases=_net(in_range & _is(_PURCHASES)),
+            r_additions=_net(in_range & _is(_ADDITIONS)),
+            r_subtractions=_net(in_range & _is(_SUBTRACTIONS)),
+            r_usage=_net(in_range & _is(_USAGE)),
+            r_net=_net(in_range),
+            r_after=_net(after_end),
+        )
+        .order_by("name")
+    )
+
+    report = []
+    for rm in rows:
+        item = rm.stock_item
+        closing = item.quantity_on_hand - rm.r_after
+        report.append(
+            {
+                "raw_material": rm,
+                "opening": quantize_quantity(closing - rm.r_net),
+                "purchases": quantize_quantity(rm.r_purchases),
+                "additions": quantize_quantity(rm.r_additions),
+                "subtractions": quantize_quantity(-rm.r_subtractions),
+                "usage": quantize_quantity(-rm.r_usage),
+                "closing": quantize_quantity(closing),
+                # Valued at the CURRENT average cost: a closing value at a past date's
+                # cost would need cost history we do not keep per day.
+                "value": quantize_quantity(closing * item.average_cost),
+            }
+        )
+    return report
+ -> get_raw_material.py -> from typing import Optional
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterial
+
+
+def get_raw_material(
+    *, raw_material_id: str, company_id: str, branch_id: str, for_update: bool = False
+) -> Optional[RawMaterial]:
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    qs = RawMaterial.objects.select_related("stock_item", "category").filter(
+        pk=raw_material_id, company_id=company_id, branch_id=branch_id
+    )
+    if for_update:
+        # of=("self",): lock the raw material only. select_for_update on a query with
+        # LEFT JOINs (nullable category) is rejected by Postgres without it.
+        qs = qs.select_for_update(of=("self", "stock_item"))
+    return qs.first()
+ -> get_stock_summary.py -> from decimal import Decimal
+
+from django.db.models import Count, DecimalField, ExpressionWrapper, F, Q, Sum
+
+from lrb.inventory.models import RawMaterial
+
+
+def get_stock_summary(*, company_id: str, branch_id: str) -> dict:
+    """Loader for the cached summary. Takes plain strings, returns plain JSON-able values."""
+    qs = RawMaterial.objects.filter(company_id=company_id, branch_id=branch_id, is_active=True)
+    value = ExpressionWrapper(
+        F("stock_item__quantity_on_hand") * F("stock_item__average_cost"),
+        output_field=DecimalField(max_digits=30, decimal_places=9),
+    )
+    totals = qs.aggregate(
+        raw_material_count=Count("id"),
+        low_stock_count=Count(
+            "id",
+            filter=Q(reorder_level__gt=0, stock_item__quantity_on_hand__lte=F("reorder_level")),
+        ),
+        stock_value=Sum(value),
+    )
+    return {
+        "raw_material_count": totals["raw_material_count"] or 0,
+        "low_stock_count": totals["low_stock_count"] or 0,
+        # str, not Decimal: cache values are serialised and Decimal is not JSON.
+        "stock_value": str((totals["stock_value"] or Decimal(0)).quantize(Decimal("0.001"))),
+    }
+->  list_raw_material_categories.py -> from typing import Optional
+
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterialCategory
+
+
+def list_raw_material_categories(
+    *, company_id: str, search: Optional[str] = None,
+    limit: Optional[int] = None, offset: int = 0,
+):
+    company_id = require_company_id(company_id)
+    qs = RawMaterialCategory.objects.filter(company_id=company_id)
+    if search:
+        qs = qs.filter(name__icontains=search)
+    return paginate_queryset(qs.order_by("name"), limit=limit, offset=offset)
+-> list_raw_materials.py -> from typing import Optional
+
+from django.db.models import F, Q
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterial
+
+
+def list_raw_materials(
+    *,
+    company_id: str,
+    branch_id: str,
+    is_active: Optional[bool] = None,
+    search: Optional[str] = None,
+    category_id: Optional[str] = None,
+    low_stock_only: bool = False,
+    limit: Optional[int] = None,
+    offset: int = 0,
+):
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    qs = RawMaterial.objects.select_related("stock_item", "category").filter(
+        company_id=company_id, branch_id=branch_id
+    )
+    if is_active is not None:
+        qs = qs.filter(is_active=is_active)
+    if search:
+        qs = qs.filter(Q(name__icontains=search) | Q(code__icontains=search))
+    if category_id:
+        qs = qs.filter(category_id=category_id)
+    if low_stock_only:
+        # reorder_level 0 means "no alert", so it can never count as low.
+        qs = qs.filter(reorder_level__gt=0, stock_item__quantity_on_hand__lte=F("reorder_level"))
+    return paginate_queryset(qs.order_by("name"), limit=limit, offset=offset)
+->  list_stock_movements.py -> from typing import Optional
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import DateRange, apply_date_range
+from lrb.core.exceptions import AppValidationError
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import MovementType, StockMovement
+
+
+def list_stock_movements(
+    *,
+    company_id: str,
+    branch_id: str,
+    raw_material_id: Optional[str] = None,
+    movement_type: Optional[str] = None,
+    occurred: Optional[DateRange] = None,
+    limit: Optional[int] = None,
+    offset: int = 0,
+):
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    qs = StockMovement.objects.select_related(
+        "stock_item", "stock_item__raw_material", "reversed_by"
+    ).filter(
+        company_id=company_id, branch_id=branch_id
+    )
+    if raw_material_id:
+        qs = qs.filter(stock_item__raw_material__pk=raw_material_id)
+    if movement_type:
+        try:
+            qs = qs.filter(movement_type=MovementType(movement_type).value)
+        except ValueError:
+            raise AppValidationError(message="Unknown movement type.", field="movement_type")
+    qs = apply_date_range(qs, "occurred_at", date_range=occurred)
+    return paginate_queryset(qs.order_by("-occurred_at", "-created_at"), limit=limit, offset=offset)
+-> services -> _common.py -> """Small checks shared by the inventory services. Not a public API."""
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.exceptions import AppValidationError
+
+
+def require_active_branch_of_company(*, company, branch):
+    require_branch_id(getattr(branch, "pk", None))
+    if str(branch.company_id) != str(company.pk) or not branch.is_active:
+        raise AppValidationError(message="Choose an active branch of this company.", field="branch")
+
+
+def clean_name(value: str, *, field: str = "name", label: str = "Name") -> str:
+    value = (value or "").strip()
+    if len(value) < 2:
+        raise AppValidationError(message=f"{label} must be at least 2 characters long.", field=field)
+    return value
+
+
+def raise_friendly_raw_material_integrity_error(error) -> None:
+    """Turn the DB's unique-violation into a readable rule. Re-raises anything else.
+
+    Postgres names the constraint; SQLite (used by some test setups) names the columns.
+    """
+    from lrb.core.exceptions import BusinessRuleViolationError
+
+    text = str(error)
+    if "unique_raw_material_code_per_branch" in text or "rawmaterial.code" in text:
+        raise BusinessRuleViolationError(
+            message="A raw material with this code already exists in this branch."
+        )
+    if "unique_raw_material_name_per_branch" in text or "index 'unique_raw_material_name" in text:
+        raise BusinessRuleViolationError(
+            message="A raw material with this name already exists in this branch."
+        )
+    raise error
+ ->  adjust_raw_material_stock.py -> from enum import Enum
+
+from django.db import transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.inventory.models import MovementType
+from lrb.inventory.selectors.get_raw_material import get_raw_material
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+
+
+class StockAdjustmentKind(str, Enum):
+    ADD = "add"
+    SUBTRACT = "subtract"
+    WASTAGE = "wastage"
+
+
+_TYPE_FOR_KIND = {
+    StockAdjustmentKind.ADD: MovementType.ADDITION,
+    StockAdjustmentKind.SUBTRACT: MovementType.SUBTRACTION,
+    StockAdjustmentKind.WASTAGE: MovementType.WASTAGE,
+}
+
+
+@transaction.atomic
+def adjust_raw_material_stock(
+    *,
+    raw_material_id: str,
+    company_id: str,
+    branch_id: str,
+    kind: StockAdjustmentKind,
+    quantity,
+    note: str,
+    unit_cost=None,
+    occurred_at=None,
+    user=None,
+    allow_negative: bool = False,
+):
+    """Manual stock changes: found some, lost some, spilled some.
+
+    A reason is mandatory. Unexplained manual stock changes are the classic way stock
+    quietly walks out of the door, so the audit trail must always say why.
+    """
+    note = (note or "").strip()
+    if not note:
+        raise AppValidationError(message="A reason is required for stock adjustments.", field="note")
+
+    raw_material = get_raw_material(
+        raw_material_id=raw_material_id, company_id=company_id, branch_id=branch_id
+    )
+    if raw_material is None:
+        raise AppValidationError(message="Raw material not found.", field="raw_material_id")
+
+    return post_stock_movement(
+        company_id=company_id,
+        branch_id=branch_id,
+        stock_item_id=str(raw_material.stock_item_id),
+        movement_type=_TYPE_FOR_KIND[StockAdjustmentKind(kind)],
+        quantity=quantity,
+        unit_cost=unit_cost if kind == StockAdjustmentKind.ADD else None,
+        occurred_at=occurred_at,
+        reference_type="raw_material",
+        reference_id=raw_material.pk,
+        note=note,
+        user=user,
+        allow_negative=allow_negative,
+    )
+-> convert_inventory_costs.py ->  from django.db.models import DecimalField, F, Value
+from django.db.models.functions import Now, Round
+
+from lrb.core.quantity import UNIT_COST_PLACES
+from lrb.inventory.models import RawMaterial, StockItem, StockMovement
+
+
+def convert_inventory_costs(*, company, rate, to_currency) -> int:
+    """Currency switch: rescale every stored cost by the rate, in the database.
+
+    Costs keep UNIT_COST_PLACES decimals whatever the currency (see core/quantity.py), so
+    unlike product prices they do not round to the currency's own decimals. The ledger is
+    append-only for users; this is the one sanctioned bulk rewrite, because leaving old
+    rows in the old currency would make every old cost-of-goods figure wrong.
+    """
+    factor = Value(rate, output_field=DecimalField(max_digits=30, decimal_places=12))
+    changed = StockItem.objects.filter(company=company).update(
+        average_cost=Round(F("average_cost") * factor, UNIT_COST_PLACES), updated_at=Now()
+    )
+    changed += RawMaterial.objects.filter(company=company).update(
+        buying_price=Round(F("buying_price") * factor, UNIT_COST_PLACES), updated_at=Now()
+    )
+    # queryset.update() skips StockMovement.save(), which is what blocks edits - on purpose.
+    changed += StockMovement.objects.filter(company=company).update(
+        unit_cost=Round(F("unit_cost") * factor, UNIT_COST_PLACES), updated_at=Now()
+    )
+    return changed
+-> create_raw_material_category.py -> from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.inventory.models import RawMaterialCategory
+from lrb.inventory.services._common import clean_name
+
+
+@transaction.atomic
+def create_raw_material_category(*, company, name: str, description: str = ""):
+    name = clean_name(name, label="Category name")
+    try:
+        return RawMaterialCategory.objects.create(
+            company=company, name=name, description=(description or "").strip()
+        )
+    except IntegrityError as e:
+        if "unique_rm_category_name_per_company" in str(e):
+            raise BusinessRuleViolationError(message="A category with this name already exists.")
+        raise
+ -> create_raw_material.py -> from decimal import Decimal
+from typing import Optional
+
+from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.core.quantity import validate_quantity, validate_unit_cost
+from lrb.core.units import get_unit
+from lrb.inventory.models import (
+    MovementType,
+    RawMaterial,
+    RawMaterialCategory,
+    StockItem,
+    StockItemKind,
+)
+from lrb.inventory.services._common import (
+    clean_name,
+    raise_friendly_raw_material_integrity_error,
+    require_active_branch_of_company,
+)
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+
+
+@transaction.atomic
+def create_raw_material(
+    *,
+    company,
+    branch,
+    name: str,
+    code: str,
+    unit: str,
+    category_id: Optional[str] = None,
+    buying_price=Decimal(0),
+    reorder_level=Decimal(0),
+    opening_quantity=None,
+    opening_cost=None,
+    is_active: bool = True,
+    user=None,
+) -> RawMaterial:
+    """Create the raw material AND its stock item together, with optional opening stock.
+
+    One transaction: a raw material can never exist without the row that holds its stock.
+    """
+    require_active_branch_of_company(company=company, branch=branch)
+    name = clean_name(name)
+    code = (code or "").strip()
+    if not code:
+        raise AppValidationError(message="Code is required.", field="code")
+    unit_code = get_unit(unit).code
+    buying_price = validate_unit_cost(value=buying_price, field="buying_price")
+    reorder_level = validate_quantity(value=reorder_level, field="reorder_level", allow_zero=True)
+
+    category = None
+    if category_id:
+        category = RawMaterialCategory.objects.filter(pk=category_id, company=company).first()
+        if category is None:
+            raise AppValidationError(message="Category not found.", field="category_id")
+
+    opening = None
+    if opening_quantity is not None:
+        opening = validate_quantity(value=opening_quantity, field="opening_quantity", allow_zero=True)
+
+    try:
+        stock_item = StockItem.objects.create(
+            company=company, branch=branch, kind=StockItemKind.RAW_MATERIAL, unit=unit_code
+        )
+        raw_material = RawMaterial.objects.create(
+            company=company,
+            branch=branch,
+            name=name,
+            code=code,
+            category=category,
+            stock_item=stock_item,
+            buying_price=buying_price,
+            reorder_level=reorder_level,
+            is_active=is_active,
+        )
+    except IntegrityError as e:
+        raise_friendly_raw_material_integrity_error(e)
+
+    if opening:
+        post_stock_movement(
+            company_id=str(company.pk),
+            branch_id=str(branch.pk),
+            stock_item_id=str(stock_item.pk),
+            movement_type=MovementType.OPENING,
+            quantity=opening,
+            unit_cost=buying_price if opening_cost is None else opening_cost,
+            reference_type="raw_material",
+            reference_id=raw_material.pk,
+            note="Opening stock",
+            user=user,
+        )
+        stock_item.refresh_from_db()
+        raw_material.stock_item = stock_item
+    return raw_material
+ -> delete_raw_material_category.py ->  from django.db import transaction
+from django.db.models import ProtectedError
+
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterialCategory
+
+
+@transaction.atomic
+def delete_raw_material_category(*, category_id: str, company_id: str) -> bool:
+    company_id = require_company_id(company_id)
+    category = RawMaterialCategory.objects.filter(pk=category_id, company_id=company_id).first()
+    if category is None:
+        raise AppValidationError(message="Category not found.", field="category_id")
+    try:
+        category.delete()
+    except ProtectedError:
+        raise BusinessRuleViolationError(
+            message="This category still has raw materials. Move them first."
+        )
+    return True
+-> delete_raw_material.py -> from django.db import transaction
+from django.db.models import ProtectedError
+
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.inventory.models import StockMovement
+from lrb.inventory.selectors.get_raw_material import get_raw_material
+
+
+@transaction.atomic
+def delete_raw_material(*, raw_material_id: str, company_id: str, branch_id: str) -> bool:
+    """Only a material that never held stock may be deleted; otherwise deactivate it.
+
+    Deleting one with history would orphan ledger rows (and, later, recipes and purchases)
+    that accounting must still be able to explain.
+    """
+    raw_material = get_raw_material(
+        raw_material_id=raw_material_id,
+        company_id=company_id,
+        branch_id=branch_id,
+        for_update=True,
+    )
+    if raw_material is None:
+        raise AppValidationError(message="Raw material not found.", field="raw_material_id")
+
+    stock_item = raw_material.stock_item
+    if StockMovement.objects.filter(stock_item=stock_item).exists():
+        raise BusinessRuleViolationError(
+            message="This material has stock history. Deactivate it instead of deleting it."
+        )
+    try:
+        raw_material.delete()  # first: RawMaterial.stock_item is PROTECT
+        stock_item.delete()
+    except ProtectedError:
+        raise BusinessRuleViolationError(message="This material is still in use.")
+    return True
+ ->  post_stock_movement.py -> """The ONLY way stock changes.
+
+Purchases, sales usage, wastage, transfers, stock takes - every one of them ends up here.
+That is what keeps quantity_on_hand, average_cost and the ledger from ever disagreeing:
+there is exactly one place that writes them, and it does so while holding a row lock.
+"""
+from datetime import timedelta
+from decimal import Decimal
+from typing import Optional
+
+from django.db import transaction
+from django.utils import timezone
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.quantity import validate_quantity, validate_unit_cost
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.costing import weighted_average_cost
+from lrb.inventory.models import (
+    INBOUND_TYPES,
+    OUTBOUND_TYPES,
+    MovementType,
+    StockItem,
+    StockMovement,
+)
+
+# Types whose cost is a real price somebody paid, so the caller must say what it was.
+_COST_REQUIRED = frozenset({MovementType.OPENING, MovementType.PURCHASE})
+_CLOCK_SKEW = timedelta(minutes=5)
+
+
+@transaction.atomic
+def post_stock_movement(
+    *,
+    company_id: str,
+    branch_id: str,
+    stock_item_id: str,
+    movement_type: str,
+    quantity,
+    unit_cost=None,
+    occurred_at=None,
+    reference_type: str = "",
+    reference_id=None,
+    note: str = "",
+    user=None,
+    allow_negative: bool = False,
+    reverses: Optional[StockMovement] = None,
+) -> StockMovement:
+    """Post one movement. `quantity` is always the positive amount; the type decides the sign.
+
+    Outbound movements are costed at the item's CURRENT average cost (the caller cannot
+    choose it - nobody may pick the cost of goods they consume). Inbound movements move
+    the average. Cost averaging follows POSTING order, not occurred_at: backdating a
+    movement does not rewrite history.
+    """
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+
+    try:
+        movement_type = MovementType(movement_type)
+    except ValueError:
+        raise AppValidationError(message="Unknown movement type.", field="movement_type")
+
+    amount = validate_quantity(value=quantity, field="quantity")
+
+    when = occurred_at or timezone.now()
+    if when > timezone.now() + _CLOCK_SKEW:
+        raise AppValidationError(
+            message="A stock movement cannot be dated in the future.", field="occurred_at"
+        )
+    if len(reference_type) > 40:
+        raise AppValidationError(message="Reference type is too long.", field="reference_type")
+
+    # Lock the row FIRST: two tills selling the last litre of milk must queue here.
+    item = (
+        StockItem.objects.select_for_update()
+        .filter(pk=stock_item_id, company_id=company_id, branch_id=branch_id)
+        .first()
+    )
+    if item is None:
+        raise AppValidationError(message="Stock item not found.", field="stock_item")
+
+    if movement_type is MovementType.REVERSAL:
+        if reverses is None:
+            raise AppValidationError(message="Nothing to reverse.", field="reverses")
+        sign = -1 if reverses.quantity > 0 else 1
+        cost = reverses.unit_cost if sign > 0 else item.average_cost
+    elif movement_type in INBOUND_TYPES:
+        sign = 1
+        if unit_cost is None:
+            if movement_type in _COST_REQUIRED:
+                raise AppValidationError(message="Enter the cost per unit.", field="unit_cost")
+            cost = item.average_cost  # an addition with no price is valued at what we hold
+        else:
+            cost = validate_unit_cost(value=unit_cost)
+    elif movement_type in OUTBOUND_TYPES:
+        sign = -1
+        cost = item.average_cost
+    else:  # pragma: no cover - the enum is closed
+        raise AppValidationError(message="Unknown movement type.", field="movement_type")
+
+    new_quantity = item.quantity_on_hand + sign * amount
+    if new_quantity < 0 and not allow_negative:
+        raise BusinessRuleViolationError(
+            message=(
+                f"Not enough stock: {item.quantity_on_hand.normalize():f} {item.unit} "
+                f"available, {amount.normalize():f} {item.unit} needed."
+            )
+        )
+
+    if sign > 0:
+        item.average_cost = weighted_average_cost(
+            on_hand=item.quantity_on_hand,
+            average_cost=item.average_cost,
+            incoming_quantity=amount,
+            incoming_cost=Decimal(cost),
+        )
+    item.quantity_on_hand = new_quantity
+    item.save(update_fields=["quantity_on_hand", "average_cost", "updated_at"])
+
+    return StockMovement.objects.create(
+        company_id=company_id,
+        branch_id=branch_id,
+        stock_item=item,
+        movement_type=movement_type.value,
+        quantity=sign * amount,
+        unit_cost=cost,
+        quantity_after=new_quantity,
+        occurred_at=when,
+        reference_type=reference_type,
+        reference_id=reference_id,
+        note=(note or "").strip(),
+        created_by=user,
+        reverses=reverses,
+    )
+ -> reverse_stock_movement.py -> from django.db import transaction
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import MovementType, StockMovement
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+
+
+@transaction.atomic
+def reverse_stock_movement(
+    *, movement_id: str, company_id: str, branch_id: str, note: str, user=None,
+    allow_negative: bool = False,
+) -> StockMovement:
+    """Undo a movement by posting its mirror image. The original row is never touched."""
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+
+    note = (note or "").strip()
+    if not note:
+        raise AppValidationError(message="Say why this movement is being reversed.", field="note")
+
+    original = StockMovement.objects.filter(
+        pk=movement_id, company_id=company_id, branch_id=branch_id
+    ).first()
+    if original is None:
+        raise AppValidationError(message="Stock movement not found.", field="movement_id")
+    if original.movement_type == MovementType.REVERSAL:
+        raise BusinessRuleViolationError(message="A reversal cannot itself be reversed.")
+
+    # post_stock_movement locks the stock item; checking AFTER that lock would be tighter,
+    # but the OneToOne on `reverses` is the hard backstop against a double reversal.
+    if StockMovement.objects.filter(reverses=original).exists():
+        raise BusinessRuleViolationError(message="This movement was already reversed.")
+
+    return post_stock_movement(
+        company_id=company_id,
+        branch_id=branch_id,
+        stock_item_id=str(original.stock_item_id),
+        movement_type=MovementType.REVERSAL,
+        quantity=abs(original.quantity),
+        occurred_at=None,
+        reference_type=original.reference_type,
+        reference_id=original.reference_id,
+        note=note,
+        user=user,
+        allow_negative=allow_negative,
+        reverses=original,
+    )
+-> update_raw_material_category.py ->   from typing import Optional
+
+from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterialCategory
+from lrb.inventory.services._common import clean_name
+
+
+@transaction.atomic
+def update_raw_material_category(
+    *, category_id: str, company_id: str, name: Optional[str] = None,
+    description: Optional[str] = None,
+):
+    company_id = require_company_id(company_id)
+    category = (
+        RawMaterialCategory.objects.select_for_update()
+        .filter(pk=category_id, company_id=company_id)
+        .first()
+    )
+    if category is None:
+        raise AppValidationError(message="Category not found.", field="category_id")
+    if name is not None:
+        category.name = clean_name(name, label="Category name")
+    if description is not None:
+        category.description = description.strip()
+    try:
+        category.save()
+    except IntegrityError as e:
+        if "unique_rm_category_name_per_company" in str(e):
+            raise BusinessRuleViolationError(message="A category with this name already exists.")
+        raise
+    return category
+-> update_raw_material.py -> from typing import Optional
+
+from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.quantity import validate_quantity, validate_unit_cost
+from lrb.core.units import get_unit
+from lrb.inventory.models import RawMaterialCategory, StockMovement
+from lrb.inventory.selectors.get_raw_material import get_raw_material
+from lrb.inventory.services._common import clean_name, raise_friendly_raw_material_integrity_error
+
+
+@transaction.atomic
+def update_raw_material(
+    *,
+    raw_material_id: str,
+    company_id: str,
+    branch_id: str,
+    name: Optional[str] = None,
+    code: Optional[str] = None,
+    unit: Optional[str] = None,
+    category_id: Optional[str] = None,
+    clear_category: bool = False,
+    buying_price=None,
+    reorder_level=None,
+    is_active: Optional[bool] = None,
+):
+    raw_material = get_raw_material(
+        raw_material_id=raw_material_id,
+        company_id=company_id,
+        branch_id=branch_id,
+        for_update=True,
+    )
+    if raw_material is None:
+        raise AppValidationError(message="Raw material not found.", field="raw_material_id")
+
+    if name is not None:
+        raw_material.name = clean_name(name)
+    if code is not None:
+        code = code.strip()
+        if not code:
+            raise AppValidationError(message="Code is required.", field="code")
+        raw_material.code = code
+    if buying_price is not None:
+        raw_material.buying_price = validate_unit_cost(value=buying_price, field="buying_price")
+    if reorder_level is not None:
+        raw_material.reorder_level = validate_quantity(
+            value=reorder_level, field="reorder_level", allow_zero=True
+        )
+    if is_active is not None:
+        raw_material.is_active = is_active
+
+    if clear_category:
+        raw_material.category = None
+    elif category_id:
+        category = RawMaterialCategory.objects.filter(pk=category_id, company_id=company_id).first()
+        if category is None:
+            raise AppValidationError(message="Category not found.", field="category_id")
+        raw_material.category = category
+
+    if unit is not None and unit.strip() != raw_material.stock_item.unit:
+        new_unit = get_unit(unit).code
+        # Stock already counted in kg cannot silently become "grams": every old quantity
+        # would be 1000x wrong. Only a material with no history may change its unit.
+        if StockMovement.objects.filter(stock_item=raw_material.stock_item).exists():
+            raise BusinessRuleViolationError(
+                message="The unit cannot change once the material has stock history."
+            )
+        raw_material.stock_item.unit = new_unit
+        raw_material.stock_item.save(update_fields=["unit", "updated_at"])
+
+    try:
+        raw_material.save()
+    except IntegrityError as e:
+        raise_friendly_raw_material_integrity_error(e)
+    return raw_material
+-> graphql -> types.py -> from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+import strawberry_django
+from strawberry import auto
+
+from lrb.inventory.models import (
+    RawMaterial,
+    RawMaterialCategory,
+    StockMovement,
+)
+from lrb.inventory.services.adjust_raw_material_stock import StockAdjustmentKind
+
+StockAdjustmentKindEnum = strawberry.enum(StockAdjustmentKind, name="StockAdjustmentKind")
+
+
+@strawberry_django.type(RawMaterialCategory)
+class RawMaterialCategoryType:
+    id: auto
+    name: auto
+    description: auto
+    created_at: auto
+    updated_at: auto
+
+
+@strawberry_django.type(RawMaterial)
+class RawMaterialType:
+    id: auto
+    name: auto
+    code: auto
+    buying_price: auto
+    reorder_level: auto
+    is_active: auto
+    created_at: auto
+    updated_at: auto
+    category: Optional[RawMaterialCategoryType]
+
+    # The stock figures live on StockItem (the selectors select_related it).
+    @strawberry.field
+    def unit(self, root: RawMaterial) -> str:
+        return root.stock_item.unit
+
+    @strawberry.field
+    def quantity_on_hand(self, root: RawMaterial) -> Decimal:
+        return root.stock_item.quantity_on_hand
+
+    @strawberry.field
+    def average_cost(self, root: RawMaterial) -> Decimal:
+        return root.stock_item.average_cost
+
+    @strawberry.field
+    def stock_value(self, root: RawMaterial) -> Decimal:
+        return (root.stock_item.quantity_on_hand * root.stock_item.average_cost).quantize(
+            Decimal("0.001")
+        )
+
+    @strawberry.field
+    def is_low_stock(self, root: RawMaterial) -> bool:
+        return root.reorder_level > 0 and root.stock_item.quantity_on_hand <= root.reorder_level
+
+
+@strawberry_django.type(StockMovement)
+class StockMovementType:
+    id: auto
+    movement_type: str
+    quantity: auto
+    unit_cost: auto
+    quantity_after: auto
+    occurred_at: auto
+    reference_type: auto
+    reference_id: auto
+    note: auto
+    created_at: auto
+
+    @strawberry.field
+    def unit(self, root: StockMovement) -> str:
+        return root.stock_item.unit
+
+    # Which material this row belongs to. A StockItem may later belong to a Product instead,
+    # so "no raw material" is a normal answer, not an error.
+    @strawberry.field
+    def material_id(self, root: StockMovement) -> Optional[strawberry.ID]:
+        material = getattr(root.stock_item, "raw_material", None)
+        return strawberry.ID(str(material.pk)) if material else None
+
+    @strawberry.field
+    def material_name(self, root: StockMovement) -> str:
+        material = getattr(root.stock_item, "raw_material", None)
+        return material.name if material else ""
+
+    @strawberry.field
+    def material_code(self, root: StockMovement) -> str:
+        material = getattr(root.stock_item, "raw_material", None)
+        return material.code if material else ""
+
+    @strawberry.field
+    def is_reversed(self, root: StockMovement) -> bool:
+        return getattr(root, "reversed_by", None) is not None
+
+
+@strawberry.type
+class RawMaterialConnection:
+    items: List[RawMaterialType]
+    total_count: int
+
+
+@strawberry.type
+class RawMaterialCategoryConnection:
+    items: List[RawMaterialCategoryType]
+    total_count: int
+
+
+@strawberry.type
+class StockMovementConnection:
+    items: List[StockMovementType]
+    total_count: int
+
+
+@strawberry.type
+class InventoryReportRowType:
+    raw_material: RawMaterialType
+    opening: Decimal
+    purchases: Decimal
+    additions: Decimal
+    subtractions: Decimal
+    usage: Decimal
+    closing: Decimal
+    value: Decimal
+
+
+@strawberry.type
+class StockSummaryType:
+    raw_material_count: int
+    low_stock_count: int
+    stock_value: Decimal
+-> inputs.py -> from datetime import datetime
+from decimal import Decimal
+from typing import Optional
+
+import strawberry
+
+from lrb.inventory.graphql.types import StockAdjustmentKindEnum
+
+
+@strawberry.input
+class CreateRawMaterialInput:
+    name: str
+    code: str
+    unit: str
+    category_id: Optional[strawberry.ID] = None
+    buying_price: Decimal = Decimal(0)
+    reorder_level: Decimal = Decimal(0)
+    opening_quantity: Optional[Decimal] = None
+    opening_cost: Optional[Decimal] = None
+    is_active: bool = True
+
+
+@strawberry.input
+class UpdateRawMaterialInput:
+    raw_material_id: strawberry.ID
+    name: Optional[str] = None
+    code: Optional[str] = None
+    unit: Optional[str] = None
+    category_id: Optional[strawberry.ID] = None
+    clear_category: bool = False
+    buying_price: Optional[Decimal] = None
+    reorder_level: Optional[Decimal] = None
+    is_active: Optional[bool] = None
+
+
+@strawberry.input
+class RawMaterialIdInput:
+    raw_material_id: strawberry.ID
+
+
+@strawberry.input
+class CreateRawMaterialCategoryInput:
+    name: str
+    description: str = ""
+
+
+@strawberry.input
+class UpdateRawMaterialCategoryInput:
+    category_id: strawberry.ID
+    name: Optional[str] = None
+    description: Optional[str] = None
+
+
+@strawberry.input
+class CategoryIdInput:
+    category_id: strawberry.ID
+
+
+@strawberry.input
+class AdjustStockInput:
+    raw_material_id: strawberry.ID
+    kind: StockAdjustmentKindEnum
+    quantity: Decimal
+    note: str
+    unit_cost: Optional[Decimal] = None  # only used when kind = ADD
+    occurred_at: Optional[datetime] = None
+
+
+@strawberry.input
+class ReverseMovementInput:
+    movement_id: strawberry.ID
+    note: str
+-> payloads.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+from lrb.inventory.graphql.types import (
+    RawMaterialCategoryType,
+    RawMaterialType,
+    StockMovementType,
+)
+
+
+@strawberry.type
+class RawMaterialMutationPayload:
+    success: bool
+    raw_material: Optional[RawMaterialType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class RawMaterialCategoryMutationPayload:
+    success: bool
+    category: Optional[RawMaterialCategoryType] = None
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.type
+class StockMovementMutationPayload:
+    success: bool
+    movement: Optional[StockMovementType] = None
+    errors: Optional[List[MutationError]] = None
+-> queries.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.graphql.clock import DateRangeInput
+from lrb.inventory.graphql.inputs import RawMaterialIdInput
+from lrb.inventory.graphql.types import (
+    InventoryReportRowType,
+    RawMaterialCategoryConnection,
+    RawMaterialConnection,
+    RawMaterialType,
+    StockMovementConnection,
+    StockSummaryType,
+)
+from lrb.inventory.selectors.cached_stock_summary import get_cached_stock_summary
+from lrb.inventory.selectors.get_inventory_report import get_inventory_report
+from lrb.inventory.selectors.get_raw_material import get_raw_material
+from lrb.inventory.selectors.list_raw_material_categories import list_raw_material_categories
+from lrb.inventory.selectors.list_raw_materials import list_raw_materials
+from lrb.inventory.selectors.list_stock_movements import list_stock_movements
+
+
+@strawberry.type
+class InventoryQuery:
+    @strawberry.field
+    @require_permission("inventory.view_rawmaterial")
+    def raw_material(
+        self, info: strawberry.Info, input: RawMaterialIdInput
+    ) -> Optional[RawMaterialType]:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        return get_raw_material(
+            raw_material_id=input.raw_material_id,
+            company_id=str(current.company_id),
+            branch_id=str(branch.pk),
+        )
+
+    @strawberry.field
+    @require_permission("inventory.view_rawmaterial")
+    def raw_materials(
+        self,
+        info: strawberry.Info,
+        is_active: Optional[bool] = None,
+        search: Optional[str] = None,
+        category_id: Optional[strawberry.ID] = None,
+        low_stock_only: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> RawMaterialConnection:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        items, total_count = list_raw_materials(
+            company_id=str(current.company_id),
+            branch_id=str(branch.pk),
+            is_active=is_active,
+            search=search,
+            category_id=category_id,
+            low_stock_only=low_stock_only,
+            limit=limit,
+            offset=offset,
+        )
+        return RawMaterialConnection(items=items, total_count=total_count)
+
+    @strawberry.field
+    @require_permission("inventory.view_rawmaterial")
+    def raw_material_categories(
+        self,
+        info: strawberry.Info,
+        search: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> RawMaterialCategoryConnection:
+        current = get_current_user_or_raise(info)
+        items, total_count = list_raw_material_categories(
+            company_id=str(current.company_id), search=search, limit=limit, offset=offset
+        )
+        return RawMaterialCategoryConnection(items=items, total_count=total_count)
+
+    @strawberry.field
+    @require_permission("inventory.view_stock")
+    def stock_movements(
+        self,
+        info: strawberry.Info,
+        raw_material_id: Optional[strawberry.ID] = None,
+        movement_type: Optional[str] = None,
+        occurred: Optional[DateRangeInput] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> StockMovementConnection:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        items, total_count = list_stock_movements(
+            company_id=str(current.company_id),
+            branch_id=str(branch.pk),
+            raw_material_id=raw_material_id,
+            movement_type=movement_type,
+            occurred=occurred.to_domain() if occurred else None,
+            limit=limit,
+            offset=offset,
+        )
+        return StockMovementConnection(items=items, total_count=total_count)
+
+    @strawberry.field
+    @require_permission("inventory.view_stock")
+    def inventory_report(
+        self, info: strawberry.Info, period: Optional[DateRangeInput] = None
+    ) -> List[InventoryReportRowType]:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        rows = get_inventory_report(
+            company_id=str(current.company_id),
+            branch_id=str(branch.pk),
+            period=period.to_domain() if period else None,
+        )
+        return [InventoryReportRowType(**row) for row in rows]
+
+    @strawberry.field
+    @require_permission("inventory.view_rawmaterial")
+    def stock_summary(self, info: strawberry.Info) -> StockSummaryType:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        data = get_cached_stock_summary(
+            company_id=str(current.company_id), branch_id=str(branch.pk)
+        )
+        return StockSummaryType(**data)
+-> mutations.py ->import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import AppPermissionDeniedError, ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.core.graphql.payloads import SimpleMutationPayload
+from lrb.inventory.graphql.inputs import (
+    AdjustStockInput,
+    CategoryIdInput,
+    CreateRawMaterialCategoryInput,
+    CreateRawMaterialInput,
+    RawMaterialIdInput,
+    ReverseMovementInput,
+    UpdateRawMaterialCategoryInput,
+    UpdateRawMaterialInput,
+)
+from lrb.inventory.graphql.payloads import (
+    RawMaterialCategoryMutationPayload,
+    RawMaterialMutationPayload,
+    StockMovementMutationPayload,
+)
+from lrb.inventory.services.adjust_raw_material_stock import adjust_raw_material_stock
+from lrb.inventory.services.create_raw_material import create_raw_material
+from lrb.inventory.services.create_raw_material_category import create_raw_material_category
+from lrb.inventory.services.delete_raw_material import delete_raw_material
+from lrb.inventory.services.delete_raw_material_category import delete_raw_material_category
+from lrb.inventory.services.reverse_stock_movement import reverse_stock_movement
+from lrb.inventory.services.update_raw_material import update_raw_material
+from lrb.inventory.services.update_raw_material_category import update_raw_material_category
+
+
+def _scope(info):
+    """(user, branch). The branch is validated server-side against the user's access."""
+    current = get_current_user_or_raise(info)
+    return current, get_active_branch(info, user=current)
+
+
+@strawberry.type
+class InventoryMutation:
+    @strawberry.mutation
+    @require_permission("inventory.add_rawmaterial")
+    def create_raw_material(
+        self, info: strawberry.Info, input: CreateRawMaterialInput
+    ) -> RawMaterialMutationPayload:
+        current, branch = _scope(info)
+        try:
+            # Opening stock is a stock change, so it needs the stock permission too: adding
+            # a material must not be a back door around inventory.adjust_stock.
+            if input.opening_quantity and not user_has_permission(
+                user=current, codename="inventory.adjust_stock"
+            ):
+                raise AppPermissionDeniedError("Missing permission: inventory.adjust_stock")
+            raw_material = create_raw_material(
+                company=current.company,
+                branch=branch,
+                name=input.name,
+                code=input.code,
+                unit=input.unit,
+                category_id=input.category_id,
+                buying_price=input.buying_price,
+                reorder_level=input.reorder_level,
+                opening_quantity=input.opening_quantity,
+                opening_cost=input.opening_cost,
+                is_active=input.is_active,
+                user=current,
+            )
+            return RawMaterialMutationPayload(success=True, raw_material=raw_material)
+        except ApplicationError as e:
+            return RawMaterialMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("inventory.change_rawmaterial")
+    def update_raw_material(
+        self, info: strawberry.Info, input: UpdateRawMaterialInput
+    ) -> RawMaterialMutationPayload:
+        current, branch = _scope(info)
+        try:
+            raw_material = update_raw_material(
+                raw_material_id=input.raw_material_id,
+                company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+                name=input.name,
+                code=input.code,
+                unit=input.unit,
+                category_id=input.category_id,
+                clear_category=input.clear_category,
+                buying_price=input.buying_price,
+                reorder_level=input.reorder_level,
+                is_active=input.is_active,
+            )
+            return RawMaterialMutationPayload(success=True, raw_material=raw_material)
+        except ApplicationError as e:
+            return RawMaterialMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("inventory.delete_rawmaterial")
+    def delete_raw_material(
+        self, info: strawberry.Info, input: RawMaterialIdInput
+    ) -> SimpleMutationPayload:
+        current, branch = _scope(info)
+        try:
+            delete_raw_material(
+                raw_material_id=input.raw_material_id,
+                company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("inventory.manage_categories")
+    def create_raw_material_category(
+        self, info: strawberry.Info, input: CreateRawMaterialCategoryInput
+    ) -> RawMaterialCategoryMutationPayload:
+        current, _branch = _scope(info)
+        try:
+            category = create_raw_material_category(
+                company=current.company, name=input.name, description=input.description
+            )
+            return RawMaterialCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return RawMaterialCategoryMutationPayload(
+                success=False, errors=[format_application_error(e)]
+            )
+
+    @strawberry.mutation
+    @require_permission("inventory.manage_categories")
+    def update_raw_material_category(
+        self, info: strawberry.Info, input: UpdateRawMaterialCategoryInput
+    ) -> RawMaterialCategoryMutationPayload:
+        current, _branch = _scope(info)
+        try:
+            category = update_raw_material_category(
+                category_id=input.category_id,
+                company_id=str(current.company_id),
+                name=input.name,
+                description=input.description,
+            )
+            return RawMaterialCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return RawMaterialCategoryMutationPayload(
+                success=False, errors=[format_application_error(e)]
+            )
+
+    @strawberry.mutation
+    @require_permission("inventory.manage_categories")
+    def delete_raw_material_category(
+        self, info: strawberry.Info, input: CategoryIdInput
+    ) -> SimpleMutationPayload:
+        current, _branch = _scope(info)
+        try:
+            delete_raw_material_category(
+                category_id=input.category_id, company_id=str(current.company_id)
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("inventory.adjust_stock")
+    def adjust_stock(
+        self, info: strawberry.Info, input: AdjustStockInput
+    ) -> StockMovementMutationPayload:
+        current, branch = _scope(info)
+        try:
+            # Wastage has its own permission: a till operator may log a spill without being
+            # allowed to quietly subtract stock.
+            if input.kind.value == "wastage" and not user_has_permission(
+                user=current, codename="inventory.record_wastage"
+            ):
+                raise AppPermissionDeniedError("Missing permission: inventory.record_wastage")
+            movement = adjust_raw_material_stock(
+                raw_material_id=input.raw_material_id,
+                company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+                kind=input.kind,
+                quantity=input.quantity,
+                note=input.note,
+                unit_cost=input.unit_cost,
+                occurred_at=input.occurred_at,
+                user=current,
+            )
+            return StockMovementMutationPayload(success=True, movement=movement)
+        except ApplicationError as e:
+            return StockMovementMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("inventory.reverse_movement")
+    def reverse_stock_movement(
+        self, info: strawberry.Info, input: ReverseMovementInput
+    ) -> StockMovementMutationPayload:
+        current, branch = _scope(info)
+        try:
+            movement = reverse_stock_movement(
+                movement_id=input.movement_id,
+                company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+                note=input.note,
+                user=current,
+            )
+            return StockMovementMutationPayload(success=True, movement=movement)
+        except ApplicationError as e:
+            return StockMovementMutationPayload(success=False, errors=[format_application_error(e)])
