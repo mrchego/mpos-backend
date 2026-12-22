@@ -210,8 +210,8 @@ class StockMovement(BaseModel):
             # The sign must match the type. REVERSAL is the one type that may go either way.
             models.CheckConstraint(
                 condition=(
-                    Q(movement_type__in=[t.value for t in INBOUND_TYPES], quantity__gt=0)
-                    | Q(movement_type__in=[t.value for t in OUTBOUND_TYPES], quantity__lt=0)
+                    Q(movement_type__in=sorted(t.value for t in INBOUND_TYPES), quantity__gt=0)
+                    | Q(movement_type__in=sorted(t.value for t in OUTBOUND_TYPES), quantity__lt=0)
                     | Q(movement_type=MovementType.REVERSAL.value, reverses__isnull=False)
                 ),
                 name="stockmovement_sign_matches_type",

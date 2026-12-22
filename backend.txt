@@ -4423,6 +4423,7 @@ TENANT_APPS = [
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
+    "lrb.recipes.apps.RecipesConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
@@ -12750,6 +12751,8 @@ from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
 from lrb.inventory.graphql.mutations import InventoryMutation
 from lrb.inventory.graphql.queries import InventoryQuery
+from lrb.recipes.graphql.mutations import RecipeMutation
+from lrb.recipes.graphql.queries import RecipeQuery
 from lrb.products.graphql.mutations import ProductMutation
 from lrb.products.graphql.queries import ProductQuery
 from lrb.staff.graphql.mutations import StaffMutation
@@ -12770,6 +12773,7 @@ class Query(
     StaffQuery,
     BranchQuery,
     InventoryQuery,
+    RecipeQuery,
     ProductQuery,
     TimeQuery,
     MoneyQuery,
@@ -12787,6 +12791,7 @@ class Mutation(
     StaffMutation,
     BranchMutation,
     InventoryMutation,
+    RecipeMutation,
     ProductMutation,
     PosMutation,
 ):
@@ -16119,3 +16124,368 @@ class InventoryMutation:
             return StockMovementMutationPayload(success=True, movement=movement)
         except ApplicationError as e:
             return StockMovementMutationPayload(success=False, errors=[format_application_error(e)])
+--------------------------------------------------------------------------------------------
+
+RECIPES APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import QuantityField
+
+
+class Recipe(BaseModel):
+    """How ONE product is made. A product with a recipe is a "recipe product".
+
+    No money is stored: cost is always worked out from current material costs.
+    """
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="recipes")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="recipes")
+    product = models.OneToOneField("products.Product", on_delete=models.CASCADE, related_name="recipe")
+    yield_quantity = QuantityField(default=1)  # portions one batch makes
+
+    class Meta:
+        ordering = ["product__name"]
+        constraints = [
+            models.CheckConstraint(condition=Q(yield_quantity__gt=0), name="recipe_yield_gt_0")
+        ]
+
+
+class RecipeLine(BaseModel):
+    recipe = models.ForeignKey(Recipe, on_delete=models.CASCADE, related_name="lines")
+    # PROTECT: a material used by a recipe cannot be deleted.
+    raw_material = models.ForeignKey(
+        "inventory.RawMaterial", on_delete=models.PROTECT, related_name="recipe_lines"
+    )
+    quantity = QuantityField()  # per batch, in the material's base unit
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["recipe", "raw_material"], name="unique_material_per_recipe"),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="recipeline_quantity_gt_0"),
+        ]
+-> permissions.py -> PERMISSION_REGISTRY = [
+    ("recipes.view_recipe", "Can view recipes and their costs", "recipes"),
+    ("recipes.add_recipe", "Can create recipes", "recipes"),
+    ("recipes.change_recipe", "Can edit recipes", "recipes"),
+    ("recipes.delete_recipe", "Can delete recipes", "recipes"),
+] -> costing.py -> """Pure recipe maths over already-loaded rows (no queries)."""
+from decimal import ROUND_FLOOR, Decimal
+
+from lrb.core.quantity import quantize_unit_cost
+
+
+def unit_cost_of(raw_material) -> Decimal:
+    # Never bought yet -> fall back to the expected buying price.
+    return raw_material.stock_item.average_cost or raw_material.buying_price
+
+
+def cost_per_portion(recipe) -> Decimal:
+    batch = sum((l.quantity * unit_cost_of(l.raw_material) for l in recipe.lines.all()), Decimal(0))
+    return quantize_unit_cost(batch / recipe.yield_quantity)
+
+
+def portions_available(recipe) -> int:
+    counts = [
+        (max(l.raw_material.stock_item.quantity_on_hand, Decimal(0)) * recipe.yield_quantity / l.quantity)
+        .to_integral_value(rounding=ROUND_FLOOR)
+        for l in recipe.lines.all()
+    ]
+    return int(min(counts, default=0))
+-> apps.py -> from django.apps import AppConfig
+from django.utils.translation import gettext_lazy as _
+
+
+class RecipesConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.recipes"
+    label = "recipes"
+    verbose_name = _("Recipes")
+-> selectors -> list_recipes.py -> from typing import Optional
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.recipes.models import Recipe
+
+
+def recipes_for_branch(*, company_id: str, branch_id: str):
+    return (
+        Recipe.objects.filter(
+            company_id=require_company_id(company_id), branch_id=require_branch_id(branch_id)
+        )
+        .select_related("product")
+        .prefetch_related("lines__raw_material__stock_item")
+    )
+
+
+def list_recipes(
+    *, company_id: str, branch_id: str, search: Optional[str] = None,
+    limit: Optional[int] = None, offset: int = 0,
+):
+    qs = recipes_for_branch(company_id=company_id, branch_id=branch_id)
+    if search:
+        qs = qs.filter(product__name__icontains=search)
+    return paginate_queryset(qs.order_by("product__name", "pk"), limit=limit, offset=offset)
+-> services -> consume_recipe.py -> """For the sales app (next phases): deduct ingredients and return the cost of goods."""
+from decimal import Decimal
+
+from django.db import transaction
+
+from lrb.core.quantity import quantize_quantity, validate_quantity
+from lrb.inventory.models import MovementType, StockItem
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+from lrb.recipes.selectors.list_recipes import recipes_for_branch
+
+
+@transaction.atomic
+def consume_recipe(
+    *, company_id: str, branch_id: str, product_id: str, portions,
+    reference_type: str, reference_id, user=None,
+) -> Decimal | None:
+    """Returns None if the product has no recipe. Raises (and rolls back) if stock is short.
+
+    A sale with several products must lock all their stock items first, in pk order.
+    """
+    recipe = recipes_for_branch(company_id=company_id, branch_id=branch_id).filter(
+        product_id=product_id
+    ).first()
+    if recipe is None:
+        return None
+    portions = validate_quantity(value=portions, field="portions")
+    lines = sorted(recipe.lines.all(), key=lambda l: str(l.raw_material.stock_item_id))
+    # Same lock order everywhere = no deadlocks between tills.
+    list(
+        StockItem.objects.select_for_update()
+        .filter(pk__in=[l.raw_material.stock_item_id for l in lines])
+        .order_by("pk")
+    )
+    cogs = Decimal(0)
+    for line in lines:
+        quantity = quantize_quantity(line.quantity * portions / recipe.yield_quantity)
+        if quantity <= 0:
+            continue
+        movement = post_stock_movement(
+            company_id=company_id, branch_id=branch_id,
+            stock_item_id=line.raw_material.stock_item_id,
+            movement_type=MovementType.USAGE, quantity=quantity,
+            reference_type=reference_type, reference_id=reference_id, user=user,
+        )
+        cogs += abs(movement.quantity) * movement.unit_cost
+    return cogs
+-> delete_recipe.py -> from django.db import transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.recipes.selectors.list_recipes import recipes_for_branch
+
+
+@transaction.atomic
+def delete_recipe(*, recipe_id: str, company_id: str, branch_id: str) -> bool:
+    recipe = recipes_for_branch(company_id=company_id, branch_id=branch_id).filter(pk=recipe_id).first()
+    if recipe is None:
+        raise AppValidationError(message="Recipe not found.", field="recipe_id")
+    recipe.delete()
+    return True
+-> save_recipe.py -> from django.db import transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.core.quantity import validate_quantity
+from lrb.inventory.models import RawMaterial
+from lrb.products.selectors.get_product import get_product
+from lrb.recipes.models import Recipe, RecipeLine
+
+
+@transaction.atomic
+def save_recipe(*, company, branch, product_id: str, yield_quantity, lines: list[dict], must_exist: bool) -> Recipe:
+    """Create the product's recipe, or replace it. Past sales are unaffected."""
+    # Locking the product stops two people creating its recipe at once.
+    product = get_product(
+        product_id=product_id, company_id=str(company.pk), branch_id=str(branch.pk), for_update=True
+    )
+    if product is None:
+        raise AppValidationError(message="Product not found.", field="product_id")
+    exists = Recipe.objects.filter(product=product).exists()
+    if exists and not must_exist:
+        raise AppValidationError(message="This product already has a recipe.", field="product_id")
+    if must_exist and not exists:
+        raise AppValidationError(message="Recipe not found.", field="product_id")
+    yield_quantity = validate_quantity(value=yield_quantity, field="yield_quantity")
+    if yield_quantity <= 0:
+        raise AppValidationError(message="Yield must be more than zero.", field="yield_quantity")
+    if not lines:
+        raise AppValidationError(message="Add at least one ingredient.", field="lines")
+
+    ids = [str(line["raw_material_id"]) for line in lines]
+    if len(ids) != len(set(ids)):
+        raise AppValidationError(message="Each ingredient can appear only once.", field="lines")
+    materials = {
+        str(m.pk): m
+        for m in RawMaterial.objects.filter(pk__in=ids, company=company, branch=branch, is_active=True)
+    }
+    if len(materials) != len(ids):
+        raise AppValidationError(message="Choose active materials from this branch.", field="lines")
+
+    new_lines = []
+    for line in lines:
+        quantity = validate_quantity(value=line["quantity"], field="lines")
+        if quantity <= 0:
+            raise AppValidationError(message="Quantities must be more than zero.", field="lines")
+        new_lines.append((materials[str(line["raw_material_id"])], quantity))
+
+    recipe, _ = Recipe.objects.update_or_create(
+        product=product,
+        defaults={"company": company, "branch": branch, "yield_quantity": yield_quantity},
+    )
+    recipe.lines.all().delete()
+    RecipeLine.objects.bulk_create(
+        [RecipeLine(recipe=recipe, raw_material=m, quantity=q) for m, q in new_lines]
+    )
+    return recipe
+-> graphql -> types.py -> from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+from lrb.recipes.costing import cost_per_portion, portions_available, unit_cost_of
+
+
+@strawberry.type
+class RecipeLineType:
+    raw_material_id: strawberry.ID
+    name: str
+    unit: str
+    quantity: Decimal
+    unit_cost: Decimal
+
+
+@strawberry.type
+class RecipeType:
+    id: strawberry.ID
+    product_id: strawberry.ID
+    product_name: str
+    price: Decimal
+    yield_quantity: Decimal
+    cost_per_portion: Decimal
+    portions_available: int
+    lines: List[RecipeLineType]
+
+    @classmethod
+    def from_model(cls, r):
+        return cls(
+            id=r.pk, product_id=r.product_id, product_name=r.product.name, price=r.product.price,
+            yield_quantity=r.yield_quantity, cost_per_portion=cost_per_portion(r),
+            portions_available=portions_available(r),
+            lines=[
+                RecipeLineType(
+                    raw_material_id=l.raw_material_id, name=l.raw_material.name,
+                    unit=l.raw_material.stock_item.unit, quantity=l.quantity,
+                    unit_cost=unit_cost_of(l.raw_material),
+                )
+                for l in r.lines.all()
+            ],
+        )
+
+
+@strawberry.type
+class RecipeConnection:
+    items: List[RecipeType]
+    total_count: int
+
+
+@strawberry.type
+class RecipeMutationPayload:
+    success: bool
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.input
+class RecipeLineInput:
+    raw_material_id: strawberry.ID
+    quantity: Decimal
+
+
+@strawberry.input
+class SaveRecipeInput:
+    product_id: strawberry.ID
+    yield_quantity: Decimal
+    lines: List[RecipeLineInput]
+-> queries.py -> from typing import Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.recipes.graphql.types import RecipeConnection, RecipeType
+from lrb.recipes.selectors.list_recipes import list_recipes
+
+
+@strawberry.type
+class RecipeQuery:
+    @strawberry.field
+    @require_permission("recipes.view_recipe")
+    def recipes(
+        self, info: strawberry.Info, search: Optional[str] = None,
+        limit: Optional[int] = None, offset: int = 0,
+    ) -> RecipeConnection:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        items, total = list_recipes(
+            company_id=str(current.company_id), branch_id=str(branch.pk),
+            search=search, limit=limit, offset=offset,
+        )
+        return RecipeConnection(items=[RecipeType.from_model(r) for r in items], total_count=total)
+-> mutations.py -> import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.recipes.graphql.types import RecipeMutationPayload, SaveRecipeInput
+from lrb.recipes.services.delete_recipe import delete_recipe
+from lrb.recipes.services.save_recipe import save_recipe
+
+
+def _save(info, input, *, must_exist):
+    current = get_current_user_or_raise(info)
+    branch = get_active_branch(info, user=current)
+    try:
+        save_recipe(
+            company=current.company, branch=branch, product_id=input.product_id,
+            yield_quantity=input.yield_quantity,
+            lines=[{"raw_material_id": l.raw_material_id, "quantity": l.quantity} for l in input.lines],
+            must_exist=must_exist,
+        )
+        return RecipeMutationPayload(success=True)
+    except ApplicationError as e:
+        return RecipeMutationPayload(success=False, errors=[format_application_error(e)])
+
+
+@strawberry.type
+class RecipeMutation:
+    @strawberry.mutation
+    @require_permission("recipes.add_recipe")
+    def create_recipe(self, info: strawberry.Info, input: SaveRecipeInput) -> RecipeMutationPayload:
+        return _save(info, input, must_exist=False)
+
+    @strawberry.mutation
+    @require_permission("recipes.change_recipe")
+    def update_recipe(self, info: strawberry.Info, input: SaveRecipeInput) -> RecipeMutationPayload:
+        return _save(info, input, must_exist=True)
+
+    @strawberry.mutation
+    @require_permission("recipes.delete_recipe")
+    def delete_recipe(self, info: strawberry.Info, recipe_id: strawberry.ID) -> RecipeMutationPayload:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        try:
+            delete_recipe(recipe_id=recipe_id, company_id=str(current.company_id), branch_id=str(branch.pk))
+            return RecipeMutationPayload(success=True)
+        except ApplicationError as e:
+            return RecipeMutationPayload(success=False, errors=[format_application_error(e)])
