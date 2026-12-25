@@ -18218,13 +18218,23 @@ from django.db.models import Q
 
 from lrb.core.models.base import BaseModel
 from lrb.core.models.fields import MoneyField
+from lrb.sales.models import PaymentMethod
+
+
+def _user_fk():
+    return models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
 
 
 class Customer(BaseModel):
     company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="customers")
     name = models.CharField(max_length=120)
-    phone = models.CharField(max_length=20)
+    phone = models.CharField(max_length=20)  # E.164
+    email = models.EmailField(blank=True, default="")
+    address = models.CharField(max_length=200, blank=True, default="")
+    tax_id = models.CharField(max_length=30, blank=True, default="")
+    notes = models.CharField(max_length=500, blank=True, default="")
     credit_limit = MoneyField(default=0)
+    is_active = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name", "pk"]
@@ -18237,7 +18247,9 @@ class CreditEntry(BaseModel):
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="entries")
     amount = MoneyField()
     note = models.CharField(max_length=200)
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    method = models.CharField(max_length=10, blank=True, default="")  # how a repayment was paid
+    due_date = models.DateField(null=True, blank=True)  # debts only
+    created_by = _user_fk()
     request_id = models.UUIDField()
 
     class Meta:
@@ -18246,12 +18258,53 @@ class CreditEntry(BaseModel):
             models.UniqueConstraint(fields=["customer", "request_id"], name="unique_credit_request"),
             models.CheckConstraint(condition=~Q(amount=0), name="credit_amount_not_zero"),
         ]
- -> permissions.py -> PERMISSION_REGISTRY = [
+
+
+class WalletEntry(BaseModel):
+    """Append-only prepaid money. Positive = deposit, negative = used or refunded."""
+
+    customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="wallet_entries")
+    amount = MoneyField()
+    method = models.CharField(max_length=10, choices=PaymentMethod.choices, blank=True, default="")
+    note = models.CharField(max_length=200)
+    created_by = _user_fk()
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["customer", "request_id"], name="unique_wallet_request"),
+            models.CheckConstraint(condition=~Q(amount=0), name="wallet_amount_not_zero"),
+        ]
+-> signals.py -> from django.db.models.signals import post_delete, post_save
+
+from lrb.core.cache.invalidation import invalidate_policy
+from lrb.customers.cache_policies import RECEIVABLES_SUMMARY
+
+
+def _clear(sender, instance, **kwargs):
+    if kwargs.get("raw"):
+        return
+    company_id = getattr(instance, "company_id", None) or instance.customer.company_id
+    invalidate_policy(policy=RECEIVABLES_SUMMARY, company_id=str(company_id))
+
+
+def connect():
+    from lrb.customers.models import CreditEntry, Customer, WalletEntry
+
+    for model in (Customer, CreditEntry, WalletEntry):
+        for signal, name in ((post_save, "save"), (post_delete, "delete")):
+            signal.connect(_clear, sender=model, weak=False,
+                           dispatch_uid=f"customers-summary-{name}-{model.__name__}")
+ ->
+ -> permissions.py ->PERMISSION_REGISTRY = [
     ("customers.view_customer", "Can view customers and balances", "customers"),
     ("customers.manage_customer", "Can add customers and set credit limits", "customers"),
     ("customers.give_credit", "Can record a debt", "customers"),
     ("customers.receive_repayment", "Can record a repayment", "customers"),
+    ("customers.manage_wallet", "Can take and refund wallet deposits", "customers"),
 ]
+
  -> apps.py -> from django.apps import AppConfig
 
 
@@ -18262,15 +18315,143 @@ class CustomersConfig(AppConfig):
 
     def ready(self):
         from lrb.core.money.usage import register_money_usage
+        from lrb.customers import signals
         from lrb.customers.models import Customer
         from lrb.customers.services.convert_money import convert_customer_money
 
+        signals.connect()
         register_money_usage(
             name="customers",
             has_data=lambda *, company: Customer.objects.filter(company=company).exists(),
             convert=convert_customer_money,
         )
--> selectors -> get_credit_entry.py -> from lrb.customers.models import CreditEntry, Customer
+-> ageing.py -> """Pure ageing maths. Repayments settle the oldest due debt first."""
+from datetime import date
+from decimal import Decimal
+
+BUCKETS = ("current", "days_1_30", "days_31_60", "days_61_90", "days_over_90")
+
+
+def age_balances(*, debts: list[tuple[date, Decimal]], repaid: Decimal, today: date) -> dict[str, Decimal]:
+    """debts = [(due_date, amount)]; repaid is a positive total."""
+    result = {name: Decimal(0) for name in BUCKETS}
+    for due, amount in sorted(debts, key=lambda d: d[0]):
+        used = min(repaid, amount)
+        repaid -= used
+        left = amount - used
+        if not left:
+            continue
+        late = (today - due).days
+        index = 0 if late <= 0 else 1 if late <= 30 else 2 if late <= 60 else 3 if late <= 90 else 4
+        result[BUCKETS[index]] += left
+    return result
+-> cache_policies -> from lrb.core.cache import CachePolicy, Consistency, register_policy
+
+RECEIVABLES_SUMMARY = register_policy(
+    CachePolicy(
+        name="customers.receivables_summary",
+        owner="customers",
+        consistency=Consistency.BOUNDED_STALE,
+        ttl=60,
+        stale_ttl=300,
+        description="Company totals owed, overdue and held in wallets. Display only.",
+        loader="lrb.customers.selectors.get_receivables_summary.get_receivables_summary",
+    )
+)
+
+-> selectors -> get_cached_receivables_summary.py -> from lrb.core.cache import cached_read
+from lrb.customers.cache_policies import RECEIVABLES_SUMMARY
+
+
+def get_cached_receivables_summary(*, company_id: str) -> dict:
+    return cached_read(policy=RECEIVABLES_SUMMARY, company_id=company_id)
+-> get_customer_profile.py-> from lrb.customers.selectors.list_customers import list_customers
+
+
+def get_customer_profile(*, company_id, customer_id):
+    return list_customers(company_id=company_id).filter(pk=customer_id).first()
+-> get_customer_statement.py -> from decimal import Decimal
+
+from django.utils import timezone
+
+from lrb.core.clock.core import local_today
+from lrb.customers.ageing import age_balances
+from lrb.customers.models import Customer
+
+
+def get_customer_statement(*, customer: Customer, start=None, end=None) -> dict:
+    today = local_today()
+    end = end or today
+    opening = balance = repaid = Decimal(0)
+    rows, debts = [], []
+    for entry in customer.entries.order_by("created_at", "pk"):
+        day = timezone.localtime(entry.created_at).date()
+        if entry.amount > 0:
+            debts.append((entry.due_date or day, entry.amount))
+        else:
+            repaid -= entry.amount
+        if day > end:
+            continue
+        balance += entry.amount
+        if start and day < start:
+            opening = balance
+            continue
+        rows.append({"id": entry.pk, "date": day, "note": entry.note, "due_date": entry.due_date,
+                     "amount": entry.amount, "balance": balance})
+    # Ageing is always "as of today", whatever period the rows show.
+    return {"opening": opening, "closing": balance, "rows": rows,
+            "ageing": age_balances(debts=debts, repaid=repaid, today=today)}
+-> get_receivables_summary.py -> from collections import defaultdict
+from decimal import Decimal
+
+from django.db.models import Sum
+
+from lrb.core.clock.core import local_today
+from lrb.core.tenancy import require_company_id
+from lrb.core.clock.zones import get_company_timezone
+from lrb.customers.ageing import age_balances
+from lrb.customers.models import CreditEntry, WalletEntry
+
+
+def get_receivables_summary(*, company_id: str) -> dict:
+    """Cache loader: plain strings in and out."""
+    company_id = require_company_id(company_id)
+    tz = get_company_timezone(company_id=company_id)
+    today = local_today(tz=tz)
+    debts, repaid = defaultdict(list), defaultdict(Decimal)
+    rows = CreditEntry.objects.filter(customer__company_id=company_id).values_list(
+        "customer_id", "amount", "due_date", "created_at")
+    for customer_id, amount, due, created in rows.iterator():
+        if amount > 0:
+            debts[customer_id].append((due or created.astimezone(tz).date(), amount))
+        else:
+            repaid[customer_id] -= amount
+    owed = overdue = Decimal(0)
+    debtors = 0
+    for customer_id, items in debts.items():
+        aged = age_balances(debts=items, repaid=repaid[customer_id], today=today)
+        total = sum(aged.values())
+        owed += total
+        overdue += total - aged["current"]
+        debtors += total > 0
+    wallet = WalletEntry.objects.filter(customer__company_id=company_id).aggregate(s=Sum("amount"))["s"] or 0
+    return {"total_owed": str(owed), "overdue": str(overdue), "debtors": debtors, "wallet_held": str(wallet)}
+ -> get_wallet.py -> from django.db.models import Sum
+
+from lrb.customers.models import Customer, WalletEntry
+
+
+def get_wallet_balance(*, customer: Customer):
+    return customer.wallet_entries.aggregate(s=Sum("amount"))["s"] or 0
+
+
+def get_wallet_entry(*, customer: Customer, request_id) -> WalletEntry | None:
+    return customer.wallet_entries.filter(request_id=request_id).first()
+
+
+def list_wallet_entries(*, customer: Customer):
+    return customer.wallet_entries.all()
+  -> get_credit_entry.py -> from lrb.customers.models import CreditEntry, Customer
 
 
 def get_credit_entry(*, customer: Customer, request_id) -> CreditEntry | None:
@@ -18299,18 +18480,30 @@ def get_customer_for_update(*, company_id, customer_id) -> Customer | None:
         .filter(pk=customer_id, company_id=require_company_id(company_id))
         .first()
     )
--> list_customers.py -> from django.db.models import Sum, Value
+-> list_customers.py ->from django.db.models import OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 
 from lrb.core.models.fields import MoneyField
 from lrb.core.tenancy import require_company_id
-from lrb.customers.models import Customer
+from lrb.customers.models import CreditEntry, Customer, WalletEntry
 
 
-def list_customers(*, company_id):
-    return Customer.objects.filter(company_id=require_company_id(company_id)).annotate(
-        balance=Coalesce(Sum("entries__amount"), Value(0), output_field=MoneyField())
+def _total(model):
+    rows = model.objects.filter(customer=OuterRef("pk")).order_by().values("customer")
+    return Coalesce(Subquery(rows.annotate(s=Sum("amount")).values("s")), Value(0), output_field=MoneyField())
+
+
+def list_customers(*, company_id, search: str = "", owing_only: bool = False):
+    # Subqueries, not two joins: joining both ledgers would multiply the sums.
+    qs = Customer.objects.filter(company_id=require_company_id(company_id)).annotate(
+        balance=_total(CreditEntry), wallet_balance=_total(WalletEntry)
     )
+    if search:
+        qs = qs.filter(Q(name__icontains=search) | Q(phone__icontains=search))
+    if owing_only:
+        qs = qs.filter(balance__gt=0)
+    return qs.order_by("name", "pk")
+
 -> list_money_rows.py -> from lrb.core.tenancy import require_company_id
 from lrb.customers.models import CreditEntry, Customer
 
@@ -18321,7 +18514,231 @@ def list_customers_for_update(*, company_id):
 
 def list_credit_entries(*, customer: Customer):
     return customer.entries.all()
--> graphql -> types.py -> from decimal import Decimal
+-> services ->_common.py -> """Lock order: company currency -> customer row."""
+from lrb.core.exceptions import AppValidationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.core.money.company import get_company_currency
+from lrb.customers.selectors.get_customer import get_customer_for_update
+from lrb.sales.models import PaymentMethod
+
+
+def lock_currency_and_customer(*, company_id, customer_id):
+    currency = get_company_currency(company_id=company_id, lock=True).code
+    customer = get_customer_for_update(company_id=company_id, customer_id=customer_id)
+    if customer is None:
+        raise AppValidationError(message="Customer not found.", field="customer_id")
+    return currency, customer
+
+
+def positive_amount(*, amount, currency):
+    amount = validate_money_amount(amount=amount, currency=currency)
+    if amount <= 0:
+        raise AppValidationError(message="Enter an amount above zero.", field="amount")
+    return amount
+
+
+def require_note(note: str) -> str:
+    note = (note or "").strip()
+    if not note:
+        raise AppValidationError(message="Add a short note.", field="note")
+    return note[:200]
+
+
+def require_method(method: str) -> str:
+    if method not in PaymentMethod.values:
+        raise AppValidationError(message="Choose a payment method.", field="method")
+    return method
+-> _details.py -> from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+
+from lrb.core.exceptions import AppValidationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.core.money.company import get_company_currency
+from lrb.core.phone import normalize_phone
+
+
+def clean_details(*, company_id, name, phone, credit_limit, email="", address="", tax_id="", notes="") -> dict:
+    name = (name or "").strip()
+    if not name:
+        raise AppValidationError(message="Enter the customer's name.", field="name")
+    email = (email or "").strip().lower()
+    if email:
+        try:
+            validate_email(email)
+        except ValidationError:
+            raise AppValidationError(message="Enter a valid email.", field="email")
+    currency = get_company_currency(company_id=company_id, lock=True).code
+    return {
+        "name": name[:120],
+        "phone": normalize_phone(value=phone, field="phone"),
+        "credit_limit": validate_money_amount(amount=credit_limit, currency=currency, field="credit_limit"),
+        "email": email,
+        "address": (address or "").strip()[:200],
+        "tax_id": (tax_id or "").strip().upper()[:30],
+        "notes": (notes or "").strip()[:500],
+    }
+ -> convert_money.py -> from django.db import transaction
+
+from lrb.core.money.amounts import quantize_money
+from lrb.customers.selectors.get_wallet import list_wallet_entries
+from lrb.customers.selectors.list_money_rows import list_credit_entries, list_customers_for_update
+
+
+@transaction.atomic
+def convert_customer_money(*, company, rate, to_currency) -> int:
+    def money(value):
+        return quantize_money(value * rate, currency=to_currency)
+
+    count = 0
+    for customer in list_customers_for_update(company_id=company.pk):
+        customer.credit_limit = money(customer.credit_limit)
+        customer.save(update_fields=["credit_limit", "updated_at"])
+        for rows in (list_credit_entries(customer=customer), list_wallet_entries(customer=customer)):
+            for entry in rows:
+                converted = money(entry.amount)
+                if converted:  # a zero would break the not-zero constraint
+                    entry.amount = converted
+                    entry.save(update_fields=["amount", "updated_at"])
+        count += 1
+    return count
+-> create_customer.py -> from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.customers.models import Customer
+from lrb.customers.services._details import clean_details
+
+
+@transaction.atomic
+def create_customer(*, company, name, phone, credit_limit, email="", address="", tax_id="", notes="") -> Customer:
+    data = clean_details(company_id=company.pk, name=name, phone=phone, credit_limit=credit_limit,
+                         email=email, address=address, tax_id=tax_id, notes=notes)
+    try:
+        with transaction.atomic():
+            return Customer.objects.create(company=company, **data)
+    except IntegrityError:
+        raise BusinessRuleViolationError(message="A customer with this phone number already exists.")
+-> record_credit_entry.py -> from django.db import transaction
+
+from lrb.core.clock.core import local_today
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.customers.models import CreditEntry
+from lrb.customers.selectors.get_credit_entry import get_credit_entry
+from lrb.customers.selectors.get_customer_balance import get_customer_balance
+from lrb.customers.services._common import (
+    lock_currency_and_customer, positive_amount, require_method, require_note,
+)
+
+
+@transaction.atomic
+def record_credit_entry(
+    *, company_id, user, repayment: bool, customer_id, amount, note, request_id, due_date=None, method: str = "",
+) -> CreditEntry:
+    currency, customer = lock_currency_and_customer(company_id=company_id, customer_id=customer_id)
+    previous = get_credit_entry(customer=customer, request_id=request_id)
+    if previous:
+        return previous  # a retry, not a second entry
+    amount = positive_amount(amount=amount, currency=currency)
+    note = require_note(note)
+    balance = get_customer_balance(customer=customer)
+    if repayment:
+        method, due_date = require_method(method), None
+        if amount > balance:
+            raise BusinessRuleViolationError(message="That is more than they owe. Put the extra in the wallet.")
+        amount = -amount
+    else:
+        method = ""
+        if not customer.is_active:
+            raise BusinessRuleViolationError(message="This customer is switched off.")
+        if balance + amount > customer.credit_limit:
+            raise BusinessRuleViolationError(message="This goes over their credit limit.")
+        due_date = due_date or local_today()
+        if due_date < local_today():
+            raise AppValidationError(message="The due date cannot be in the past.", field="due_date")
+    return CreditEntry.objects.create(
+        customer=customer, amount=amount, note=note, method=method, due_date=due_date,
+        created_by=user, request_id=request_id,
+    )
+-> set_customer_active.py -> from django.db import transaction
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.customers.selectors.get_customer_balance import get_customer_balance
+from lrb.customers.selectors.get_wallet import get_wallet_balance
+from lrb.customers.services._common import lock_currency_and_customer
+
+
+@transaction.atomic
+def set_customer_active(*, company_id, customer_id, is_active: bool):
+    _, customer = lock_currency_and_customer(company_id=company_id, customer_id=customer_id)
+    if not is_active and (get_customer_balance(customer=customer) or get_wallet_balance(customer=customer)):
+        raise BusinessRuleViolationError(message="Clear their debt and wallet first.")
+    customer.is_active = is_active
+    customer.save(update_fields=["is_active", "updated_at"])
+    return customer
+-> update_customer.py -> from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.customers.services._common import lock_currency_and_customer
+from lrb.customers.services._details import clean_details
+
+
+@transaction.atomic
+def update_customer(*, company_id, customer_id, name, phone, credit_limit, email="", address="", tax_id="", notes=""):
+    _, customer = lock_currency_and_customer(company_id=company_id, customer_id=customer_id)
+    data = clean_details(company_id=company_id, name=name, phone=phone, credit_limit=credit_limit,
+                         email=email, address=address, tax_id=tax_id, notes=notes)
+    for field, value in data.items():
+        setattr(customer, field, value)
+    try:
+        with transaction.atomic():
+            customer.save(update_fields=[*data, "updated_at"])
+    except IntegrityError:
+        raise BusinessRuleViolationError(message="A customer with this phone number already exists.")
+    return customer
+-> wallet.py -> from django.db import transaction
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.customers.models import CreditEntry, WalletEntry
+from lrb.customers.selectors.get_credit_entry import get_credit_entry
+from lrb.customers.selectors.get_customer_balance import get_customer_balance
+from lrb.customers.selectors.get_wallet import get_wallet_balance, get_wallet_entry
+from lrb.customers.services._common import (
+    lock_currency_and_customer, positive_amount, require_method, require_note,
+)
+
+
+@transaction.atomic
+def record_wallet_entry(*, company_id, user, refund: bool, customer_id, amount, note, method, request_id):
+    currency, customer = lock_currency_and_customer(company_id=company_id, customer_id=customer_id)
+    previous = get_wallet_entry(customer=customer, request_id=request_id)
+    if previous:
+        return previous
+    amount = positive_amount(amount=amount, currency=currency)
+    if refund and amount > get_wallet_balance(customer=customer):
+        raise BusinessRuleViolationError(message="The wallet does not have that much.")
+    return WalletEntry.objects.create(
+        customer=customer, amount=-amount if refund else amount, method=require_method(method),
+        note=require_note(note), created_by=user, request_id=request_id,
+    )
+
+
+@transaction.atomic
+def pay_debt_from_wallet(*, company_id, user, customer_id, amount, request_id):
+    """Both ledgers move together, or neither does."""
+    currency, customer = lock_currency_and_customer(company_id=company_id, customer_id=customer_id)
+    previous = get_credit_entry(customer=customer, request_id=request_id)
+    if previous:
+        return previous
+    amount = positive_amount(amount=amount, currency=currency)
+    if amount > get_wallet_balance(customer=customer):
+        raise BusinessRuleViolationError(message="The wallet does not have that much.")
+    if amount > get_customer_balance(customer=customer):
+        raise BusinessRuleViolationError(message="That is more than they owe.")
+    common = {"customer": customer, "amount": -amount, "created_by": user, "request_id": request_id}
+    WalletEntry.objects.create(note="Used to pay debt", **common)
+    return CreditEntry.objects.create(note="Paid from wallet", method="wallet", **common)
+ -> graphql -> types.py -> import datetime
+from decimal import Decimal
+from typing import List, Optional
 
 import strawberry
 
@@ -18331,10 +18748,69 @@ class CustomerType:
     id: strawberry.ID
     name: str
     phone: str
+    email: str
+    address: str
+    tax_id: str
+    notes: str
+    is_active: bool
     credit_limit: Decimal
     balance: Decimal
--> inputs.py -> import uuid
+    wallet_balance: Decimal
+
+
+@strawberry.type
+class CustomerPageType:
+    items: List[CustomerType]
+    total_count: int
+
+
+@strawberry.type
+class ReceivablesSummaryType:
+    total_owed: Decimal
+    overdue: Decimal
+    debtors: int
+    wallet_held: Decimal
+
+
+@strawberry.type
+class AgeingType:
+    current: Decimal
+    days_1_30: Decimal = strawberry.field(name="days1To30")
+    days_31_60: Decimal = strawberry.field(name="days31To60")
+    days_61_90: Decimal = strawberry.field(name="days61To90")
+    days_over_90: Decimal = strawberry.field(name="daysOver90")
+
+
+@strawberry.type
+class StatementRowType:
+    id: strawberry.ID
+    date: datetime.date
+    note: str
+    due_date: Optional[datetime.date]
+    amount: Decimal
+    balance: Decimal
+
+
+@strawberry.type
+class StatementType:
+    opening: Decimal
+    closing: Decimal
+    ageing: AgeingType
+    rows: List[StatementRowType]
+
+
+@strawberry.type
+class WalletEntryType:
+    id: strawberry.ID
+    created_at: datetime.datetime
+    note: str
+    method: str
+    amount: Decimal
+
+-> inputs.py -> import datetime
+import uuid
 from decimal import Decimal
+from typing import Optional
 
 import strawberry
 
@@ -18344,6 +18820,15 @@ class CreateCustomerInput:
     name: str
     phone: str
     credit_limit: Decimal
+    email: str = ""
+    address: str = ""
+    tax_id: str = ""
+    notes: str = ""
+
+
+@strawberry.input
+class UpdateCustomerInput(CreateCustomerInput):
+    customer_id: strawberry.ID
 
 
 @strawberry.input
@@ -18352,7 +18837,42 @@ class CreditEntryInput:
     amount: Decimal
     note: str
     request_id: uuid.UUID
-->  payloads.py -> from typing import List, Optional
+    due_date: Optional[datetime.date] = None
+    method: str = ""
+
+
+@strawberry.input
+class WalletEntryInput:
+    customer_id: strawberry.ID
+    amount: Decimal
+    note: str
+    method: str
+    request_id: uuid.UUID
+
+
+@strawberry.input
+class PayFromWalletInput:
+    customer_id: strawberry.ID
+    amount: Decimal
+    request_id: uuid.UUID
+
+-> mappers.py -> from lrb.customers.graphql import types
+
+_FIELDS = ("name", "phone", "email", "address", "tax_id", "notes", "is_active",
+           "credit_limit", "balance", "wallet_balance")
+
+
+def customer_type(c) -> types.CustomerType:
+    return types.CustomerType(id=c.pk, **{f: getattr(c, f) for f in _FIELDS})
+
+
+def statement_type(data: dict) -> types.StatementType:
+    return types.StatementType(
+        opening=data["opening"], closing=data["closing"],
+        ageing=types.AgeingType(**data["ageing"]),
+        rows=[types.StatementRowType(**row) for row in data["rows"]],
+    )
+ ->payloads.py -> from typing import List, Optional
 
 import strawberry
 
@@ -18363,27 +18883,70 @@ from lrb.core.graphql.errors import MutationError
 class CustomerPayload:
     success: bool
     errors: Optional[List[MutationError]] = None
-->queries.py -> from typing import List
+->queries.py -> import datetime
+from typing import List, Optional
 
 import strawberry
 
 from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
 from lrb.authorization.decorators import require_permission
-from lrb.customers.graphql.types import CustomerType
+from lrb.core.pagination import paginate_queryset
+from lrb.customers.graphql import types
+from lrb.customers.graphql.mappers import customer_type, statement_type
+from lrb.customers.selectors.get_cached_receivables_summary import get_cached_receivables_summary
+from lrb.customers.selectors.get_customer_profile import get_customer_profile
+from lrb.customers.selectors.get_customer_statement import get_customer_statement
+from lrb.customers.selectors.get_wallet import list_wallet_entries
 from lrb.customers.selectors.list_customers import list_customers
+
+
+def _profile(info, customer_id):
+    user = get_current_user_or_raise(info)
+    return get_customer_profile(company_id=user.company_id, customer_id=customer_id)
 
 
 @strawberry.type
 class CustomerQuery:
     @strawberry.field
     @require_permission("customers.view_customer")
-    def customers(self, info: strawberry.Info) -> List[CustomerType]:
+    def customer_page(self, info: strawberry.Info, search: str = "", owing_only: bool = False,
+                      limit: int = 20, offset: int = 0) -> types.CustomerPageType:
         user = get_current_user_or_raise(info)
-        return [
-            CustomerType(id=c.pk, name=c.name, phone=c.phone, credit_limit=c.credit_limit, balance=c.balance)
-            for c in list_customers(company_id=user.company_id)
-        ]
--> mutations.py -> from dataclasses import asdict
+        items, total = paginate_queryset(
+            list_customers(company_id=user.company_id, search=search.strip(), owing_only=owing_only),
+            limit=limit, offset=offset)
+        return types.CustomerPageType(items=[customer_type(c) for c in items], total_count=total)
+
+    @strawberry.field
+    @require_permission("customers.view_customer")
+    def customer(self, info: strawberry.Info, id: strawberry.ID) -> Optional[types.CustomerType]:
+        found = _profile(info, id)
+        return customer_type(found) if found else None
+
+    @strawberry.field
+    @require_permission("customers.view_customer")
+    def customer_statement(self, info: strawberry.Info, customer_id: strawberry.ID,
+                           start: Optional[datetime.date] = None,
+                           end: Optional[datetime.date] = None) -> Optional[types.StatementType]:
+        found = _profile(info, customer_id)
+        return statement_type(get_customer_statement(customer=found, start=start, end=end)) if found else None
+
+    @strawberry.field
+    @require_permission("customers.view_customer")
+    def customer_wallet_entries(self, info: strawberry.Info,
+                                customer_id: strawberry.ID) -> List[types.WalletEntryType]:
+        found = _profile(info, customer_id)
+        rows = list_wallet_entries(customer=found)[:100] if found else []
+        return [types.WalletEntryType(id=e.pk, created_at=e.created_at, note=e.note,
+                                      method=e.method, amount=e.amount) for e in rows]
+
+    @strawberry.field
+    @require_permission("customers.view_customer")
+    def receivables_summary(self, info: strawberry.Info) -> types.ReceivablesSummaryType:
+        user = get_current_user_or_raise(info)
+        return types.ReceivablesSummaryType(**get_cached_receivables_summary(company_id=str(user.company_id)))
+
+-> mutations.py ->from dataclasses import asdict
 
 import strawberry
 
@@ -18391,10 +18954,13 @@ from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or
 from lrb.authorization.decorators import require_permission
 from lrb.core.exceptions import ApplicationError
 from lrb.core.graphql.errors import format_application_error
-from lrb.customers.graphql.inputs import CreateCustomerInput, CreditEntryInput
+from lrb.customers.graphql import inputs
 from lrb.customers.graphql.payloads import CustomerPayload
 from lrb.customers.services.create_customer import create_customer
 from lrb.customers.services.record_credit_entry import record_credit_entry
+from lrb.customers.services.set_customer_active import set_customer_active
+from lrb.customers.services.update_customer import update_customer
+from lrb.customers.services.wallet import pay_debt_from_wallet, record_wallet_entry
 
 
 def _run(action) -> CustomerPayload:
@@ -18405,26 +18971,58 @@ def _run(action) -> CustomerPayload:
         return CustomerPayload(success=False, errors=[format_application_error(e)])
 
 
-def _record(info, input: CreditEntryInput, *, repayment: bool) -> CustomerPayload:
-    user = get_current_user_or_raise(info)
-    return _run(lambda: record_credit_entry(
-        company_id=user.company_id, user=user, repayment=repayment, **asdict(input)))
-
-
 @strawberry.type
 class CustomerMutation:
     @strawberry.mutation
     @require_permission("customers.manage_customer")
-    def create_customer(self, info: strawberry.Info, input: CreateCustomerInput) -> CustomerPayload:
+    def create_customer(self, info: strawberry.Info, input: inputs.CreateCustomerInput) -> CustomerPayload:
         user = get_current_user_or_raise(info)
         return _run(lambda: create_customer(company=user.company, **asdict(input)))
 
     @strawberry.mutation
+    @require_permission("customers.manage_customer")
+    def update_customer(self, info: strawberry.Info, input: inputs.UpdateCustomerInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: update_customer(company_id=user.company_id, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("customers.manage_customer")
+    def set_customer_active(self, info: strawberry.Info, customer_id: strawberry.ID,
+                            is_active: bool) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: set_customer_active(
+            company_id=user.company_id, customer_id=customer_id, is_active=is_active))
+
+    @strawberry.mutation
     @require_permission("customers.give_credit")
-    def record_customer_debt(self, info: strawberry.Info, input: CreditEntryInput) -> CustomerPayload:
-        return _record(info, input, repayment=False)
+    def record_customer_debt(self, info: strawberry.Info, input: inputs.CreditEntryInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: record_credit_entry(
+            company_id=user.company_id, user=user, repayment=False, **asdict(input)))
 
     @strawberry.mutation
     @require_permission("customers.receive_repayment")
-    def record_customer_repayment(self, info: strawberry.Info, input: CreditEntryInput) -> CustomerPayload:
-        return _record(info, input, repayment=True)
+    def record_customer_repayment(self, info: strawberry.Info, input: inputs.CreditEntryInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: record_credit_entry(
+            company_id=user.company_id, user=user, repayment=True, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("customers.manage_wallet")
+    def deposit_to_wallet(self, info: strawberry.Info, input: inputs.WalletEntryInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: record_wallet_entry(
+            company_id=user.company_id, user=user, refund=False, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("customers.manage_wallet")
+    def refund_from_wallet(self, info: strawberry.Info, input: inputs.WalletEntryInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: record_wallet_entry(
+            company_id=user.company_id, user=user, refund=True, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("customers.receive_repayment")
+    def pay_debt_from_wallet(self, info: strawberry.Info, input: inputs.PayFromWalletInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: pay_debt_from_wallet(company_id=user.company_id, user=user, **asdict(input)))
