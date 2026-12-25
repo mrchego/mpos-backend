@@ -20,6 +20,8 @@ from lrb.purchasing.graphql.mutations import PurchasingMutation
 from lrb.purchasing.graphql.queries import PurchasingQuery
 from lrb.recipes.graphql.mutations import RecipeMutation
 from lrb.recipes.graphql.queries import RecipeQuery
+from lrb.sales.graphql.queries import SalesQuery
+from lrb.sales.graphql.mutations import SalesMutation
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -42,6 +44,7 @@ class Query(
     InventoryQuery,
     RecipeQuery,
     PurchasingQuery,
+    SalesQuery,
     ProductQuery,
     TimeQuery,
     MoneyQuery,
@@ -61,6 +64,7 @@ class Mutation(
     InventoryMutation,
     PurchasingMutation,
     RecipeMutation,
+    SalesMutation,
     ProductMutation,
     PosMutation,
 ):

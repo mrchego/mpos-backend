@@ -4424,6 +4424,7 @@ TENANT_APPS = [
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
     "lrb.recipes.apps.RecipesConfig",
+    "lrb.sales.apps.SalesConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
@@ -6606,14 +6607,16 @@ from lrb.pos.permissions import PERMISSION_REGISTRY as POS_PERMISSIONS
 from lrb.inventory.permissions import PERMISSION_REGISTRY as INVENTORY_PERMISSIONS
 from lrb.recipes.permissions import PERMISSION_REGISTRY as RECIPES_PERMISSIONS
 from lrb.purchasing.permissions import PERMISSION_REGISTRY as PURCHASING_PERMISSIONS
-
+from lrb.sales.permissions import PERMISSION_REGISTRY as SALES_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
     *INVENTORY_PERMISSIONS,
     *RECIPES_PERMISSIONS,
     *PURCHASING_PERMISSIONS,
+    *SALES_PERMISSIONS,
 ]
+
 ->  decorators.py -> from functools import wraps
 
 from lrb.authorization.selectors.user_has_permission import user_has_permission
@@ -12761,10 +12764,14 @@ from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
 from lrb.inventory.graphql.mutations import InventoryMutation
 from lrb.inventory.graphql.queries import InventoryQuery
-from lrb.recipes.graphql.mutations import RecipeMutation
-from lrb.recipes.graphql.queries import RecipeQuery
 from lrb.products.graphql.mutations import ProductMutation
 from lrb.products.graphql.queries import ProductQuery
+from lrb.purchasing.graphql.mutations import PurchasingMutation
+from lrb.purchasing.graphql.queries import PurchasingQuery
+from lrb.recipes.graphql.mutations import RecipeMutation
+from lrb.recipes.graphql.queries import RecipeQuery
+from lrb.sales.graphql.queries import SalesQuery
+from lrb.sales.graphql.mutations import SalesMutation
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -12772,6 +12779,8 @@ from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
 from lrb.pos.graphql.queries import PosQuery
 from lrb.pos.graphql.mutations import PosMutation
+
+
 
 @strawberry.type
 class Query(
@@ -12784,6 +12793,8 @@ class Query(
     BranchQuery,
     InventoryQuery,
     RecipeQuery,
+    PurchasingQuery,
+    SalesQuery,
     ProductQuery,
     TimeQuery,
     MoneyQuery,
@@ -12801,13 +12812,16 @@ class Mutation(
     StaffMutation,
     BranchMutation,
     InventoryMutation,
+    PurchasingMutation,
     RecipeMutation,
+    SalesMutation,
     ProductMutation,
     PosMutation,
 ):
     pass
 
 schema = strawberry.Schema(query=Query, mutation=Mutation, extensions=[RateLimitExtension])
+
 
 -> urls_public.py -> from django.conf import settings
 from django.conf.urls.static import static
@@ -17161,3 +17175,1024 @@ class PurchasingMutation:
             company_id=user.company_id, branch_id=branch.pk, purchase_id=purchase_id,
             amount=amount, method=method, user=user,
         ))
+
+
+
+--------------------------------------------------------------------------------------------
+
+SALES APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import F, Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import MoneyField, UnitCostField
+
+
+class PaymentMethod(models.TextChoices):
+    CASH = "cash", "Cash"
+    MPESA = "mpesa", "M-Pesa"
+    CARD = "card", "Card"
+    CHEQUE = "cheque", "Cheque"
+
+
+class OrderKind(models.TextChoices):
+    DINE_IN = "dine_in", "Dine in"
+    TAKE_AWAY = "take_away", "Take away"
+    DELIVERY = "delivery", "Delivery"
+
+
+class OrderStatus(models.TextChoices):
+    OPEN = "open", "Open"
+    PAID = "paid", "Paid"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class LineStatus(models.TextChoices):
+    NEW = "new", "New"
+    PREPARING = "preparing", "Preparing"
+    READY = "ready", "Ready"
+    SERVED = "served", "Served"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+def _user_fk(**kwargs):
+    return models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+", **kwargs)
+
+
+class Shift(BaseModel):
+    """One open shift per branch: the period the till's money is counted over."""
+
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="shifts")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="shifts")
+    number = models.PositiveIntegerField()
+    opened_by = _user_fk()
+    opened_at = models.DateTimeField()
+    closed_by = _user_fk(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=500, blank=True, default="")
+
+    class Meta:
+        ordering = ["-opened_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["branch", "number"], name="unique_shift_number"),
+            models.UniqueConstraint(fields=["branch"], condition=Q(closed_at__isnull=True), name="one_open_shift_per_branch"),
+        ]
+
+
+class ShiftAmount(BaseModel):
+    shift = models.ForeignKey(Shift, on_delete=models.CASCADE, related_name="amounts")
+    method = models.CharField(max_length=10, choices=PaymentMethod.choices)
+    opening = MoneyField(default=0)
+    expected = MoneyField(null=True, blank=True)  # frozen at close
+    counted = MoneyField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["shift", "method"], name="unique_shift_method")]
+
+
+class Order(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="orders")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="orders")
+    shift = models.ForeignKey(Shift, on_delete=models.PROTECT, related_name="orders")
+    number = models.PositiveIntegerField()
+    kind = models.CharField(max_length=12, choices=OrderKind.choices, default=OrderKind.DINE_IN)
+    label = models.CharField(max_length=80, blank=True, default="")  # table or customer name
+    status = models.CharField(max_length=12, choices=OrderStatus.choices, default=OrderStatus.OPEN)
+    total = MoneyField(default=0)
+    paid = MoneyField(default=0)
+    served_by = _user_fk()   # who gets the credit
+    created_by = _user_fk()  # who was signed in on the device
+    request_id = models.UUIDField()  # same id twice = same order, not a second one
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["branch", "status", "created_at"], name="order_branch_status_idx")]
+        constraints = [
+            models.UniqueConstraint(fields=["branch", "number"], name="unique_order_number"),
+            models.UniqueConstraint(fields=["company", "request_id"], name="unique_order_request"),
+            models.CheckConstraint(condition=Q(paid__gte=0) & Q(paid__lte=F("total")), name="order_paid_range"),
+        ]
+
+
+class OrderLine(BaseModel):
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="lines")
+    product = models.ForeignKey("products.Product", on_delete=models.PROTECT, related_name="order_lines")
+    name = models.CharField(max_length=255)  # snapshot: renaming a product never rewrites a receipt
+    unit_price = MoneyField()                # snapshot
+    quantity = models.PositiveIntegerField()
+    total = MoneyField()
+    cogs = UnitCostField(default=0)          # what the ingredients cost at the moment of sale
+    status = models.CharField(max_length=12, choices=LineStatus.choices, default=LineStatus.NEW)
+    note = models.CharField(max_length=200, blank=True, default="")
+    batch_id = models.UUIDField()            # retry key for one "send to kitchen"
+    cancelled_by = _user_fk(null=True, blank=True)
+    cancel_reason = models.CharField(max_length=200, blank=True, default="")
+    wasted = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["created_at", "pk"]
+        indexes = [models.Index(fields=["order", "status"], name="orderline_order_status_idx")]
+
+
+class Payment(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="order_payments")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="order_payments")
+    order = models.ForeignKey(Order, on_delete=models.PROTECT, related_name="payments")
+    shift = models.ForeignKey(Shift, on_delete=models.PROTECT, related_name="payments")
+    method = models.CharField(max_length=10, choices=PaymentMethod.choices)
+    amount = MoneyField()
+    reference = models.CharField(max_length=40, blank=True, default="")
+    received_by = _user_fk()
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "request_id"], name="unique_payment_request"),
+            # One M-Pesa message can't pay two bills.
+            models.UniqueConstraint(
+                fields=["company", "reference"],
+                condition=Q(method="mpesa") & ~Q(reference=""),
+                name="unique_mpesa_reference",
+            ),
+            models.CheckConstraint(condition=Q(amount__gt=0), name="payment_amount_gt_0"),
+        ]
+ -> permissions.py -> # (codename, label, category). Roles are admin-defined collections of these.
+# pos.sell / pos.take_payment / pos.view_kitchen / pos.manage_shift already live in lrb.pos.
+PERMISSION_REGISTRY = [
+    ("sales.view_sales", "Can view orders, payments and shift reports", "sales"),
+    ("sales.manage_all_tabs", "Can add to and cancel on other waiters' tabs", "sales"),
+    ("sales.void_order", "Can cancel items the kitchen has already started", "sales"),
+    ("sales.close_any_shift", "Can close a shift someone else opened", "sales"),
+]
+-> apps.py -> from django.apps import AppConfig
+
+
+class SalesConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.sales"
+    label = "sales"
+
+    def ready(self):
+        from lrb.core.money.usage import register_money_usage
+        from lrb.sales.models import Order, Shift
+        from lrb.sales.services.convert_money import convert_sales_money
+
+        register_money_usage(
+            name="sales",
+            has_data=lambda *, company: (
+                Order.objects.filter(company=company).exists()
+                or Shift.objects.filter(company=company).exists()
+            ),
+            convert=convert_sales_money,
+        )
+-> selectors -> sales.py -> from django.db.models import Sum
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.products.models import Product
+from lrb.recipes.costing import portions_available
+from lrb.recipes.selectors.list_recipes import recipes_for_branch
+from lrb.sales.models import LineStatus, Order, OrderStatus, Payment, Shift
+
+
+def _scope(company_id, branch_id) -> dict:
+    return {"company_id": require_company_id(company_id), "branch_id": require_branch_id(branch_id)}
+
+
+def list_menu(*, company_id, branch_id) -> list[tuple]:
+    """[(product, portions_left | None)]. None = no recipe, so nothing to run out of."""
+    scope = _scope(company_id, branch_id)
+    left = {r.product_id: portions_available(r) for r in recipes_for_branch(company_id=company_id, branch_id=branch_id)}
+    products = Product.objects.filter(is_active=True, **scope).order_by("name", "pk")
+    return [(p, left.get(p.pk)) for p in products]
+
+
+def list_orders(*, company_id, branch_id):
+    return (
+        Order.objects.filter(**_scope(company_id, branch_id))
+        .select_related("served_by")
+        .prefetch_related("lines")
+        .order_by("-created_at")
+    )
+
+
+def list_kitchen_orders(*, company_id, branch_id):
+    """Oldest first: the kitchen cooks in the order tickets arrived."""
+    active = [LineStatus.NEW, LineStatus.PREPARING, LineStatus.READY]
+    ids = (
+        Order.objects.filter(lines__status__in=active, **_scope(company_id, branch_id))
+        .exclude(status=OrderStatus.CANCELLED)
+        .values("pk")
+    )
+    return list_orders(company_id=company_id, branch_id=branch_id).filter(pk__in=ids).order_by("created_at")
+
+
+def get_open_shift(*, company_id, branch_id):
+    return Shift.objects.filter(closed_at__isnull=True, **_scope(company_id, branch_id)).first()
+
+
+def list_shifts(*, company_id, branch_id):
+    return (
+        Shift.objects.filter(**_scope(company_id, branch_id))
+        .select_related("opened_by", "closed_by")
+        .prefetch_related("amounts")
+        .order_by("-opened_at")
+    )
+
+
+def shift_takings(*, shift) -> dict:
+    """{method: money received during this shift}."""
+    rows = Payment.objects.filter(shift=shift).values("method").annotate(total=Sum("amount"))
+    return {r["method"]: r["total"] for r in rows}
+-> services -> _common.py -> """Shared by the sales services. Not a public API.
+
+Lock order, everywhere in this app: branch -> company currency -> shift/order -> stock items (by pk).
+"""
+from lrb.core.exceptions import AppPermissionDeniedError, AppValidationError, BusinessRuleViolationError
+from lrb.core.money.company import get_company_currency
+from lrb.sales.models import Order, OrderStatus, Shift
+
+
+def lock_currency(company_id) -> str:
+    return get_company_currency(company_id=company_id, lock=True).code
+
+
+def require_open_shift(*, company_id, branch_id) -> Shift:
+    # Locked, so a shift cannot be closed between this check and the sale being saved.
+    shift = (
+        Shift.objects.select_for_update()
+        .filter(company_id=company_id, branch_id=branch_id, closed_at__isnull=True)
+        .first()
+    )
+    if shift is None:
+        raise BusinessRuleViolationError(message="No shift is open. Start a shift first.")
+    return shift
+
+
+def lock_open_order(*, company_id, branch_id, order_id) -> Order:
+    order = (
+        Order.objects.select_for_update()
+        .filter(pk=order_id, company_id=company_id, branch_id=branch_id)
+        .first()
+    )
+    if order is None:
+        raise AppValidationError(message="Order not found.", field="order_id")
+    if order.status == OrderStatus.CANCELLED:
+        raise BusinessRuleViolationError(message="This order was cancelled.")
+    return order
+
+
+def require_own_tab(*, order, actor, manage_all: bool) -> None:
+    if order.served_by_id != actor.pk and not manage_all:
+        raise AppPermissionDeniedError("This tab belongs to another waiter.")
+ -> convert_money.py -> from decimal import Decimal
+
+from django.db import transaction
+
+from lrb.core.money.amounts import quantize_money
+from lrb.sales.models import LineStatus, Order, Shift
+
+
+@transaction.atomic
+def convert_sales_money(*, company, rate, to_currency) -> int:
+    def money(value):
+        return quantize_money(value * rate, currency=to_currency)
+
+    count = 0
+    for order in Order.objects.select_for_update().filter(company=company):
+        settled = order.paid == order.total
+        total = Decimal(0)
+        for line in order.lines.all():
+            line.unit_price = money(line.unit_price)
+            line.total = money(line.total)
+            line.cogs = (line.cogs * rate).quantize(Decimal("0.000001"))
+            line.save(update_fields=["unit_price", "total", "cogs", "updated_at"])
+            if line.status != LineStatus.CANCELLED:
+                total += line.total
+        for payment in order.payments.all():
+            payment.amount = money(payment.amount)
+            payment.save(update_fields=["amount", "updated_at"])
+        order.total = total
+        order.paid = total if settled else min(money(order.paid), total)
+        order.save(update_fields=["total", "paid", "updated_at"])
+        count += 1
+    for shift in Shift.objects.select_for_update().filter(company=company):
+        for row in shift.amounts.all():
+            row.opening = money(row.opening)
+            row.expected = None if row.expected is None else money(row.expected)
+            row.counted = None if row.counted is None else money(row.counted)
+            row.save(update_fields=["opening", "expected", "counted", "updated_at"])
+        count += 1
+    return count
+ -> kitchen.py -> from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.exceptions import AppValidationError
+from lrb.sales.models import LineStatus, Order
+from lrb.sales.services._common import lock_open_order
+
+# The only moves allowed, keyed by where the items are now.
+NEXT = {
+    LineStatus.NEW: LineStatus.PREPARING,
+    LineStatus.PREPARING: LineStatus.READY,
+    LineStatus.READY: LineStatus.SERVED,
+}
+
+
+@transaction.atomic
+def advance_order(*, company_id, branch_id, order_id, from_status: str) -> Order:
+    """Move every item of a ticket that is at `from_status` one step on.
+
+    Passing where the items ARE (not where to go) makes a double tap harmless.
+    """
+    if from_status not in NEXT:
+        raise AppValidationError(message="Nothing to move.", field="from_status")
+    order = lock_open_order(company_id=company_id, branch_id=branch_id, order_id=order_id)
+    order.lines.filter(status=from_status).update(status=NEXT[from_status], updated_at=timezone.now())
+    return order
+ -> orders.py -> from django.db import transaction
+from django.db.models import Max, Sum
+
+from lrb.branches.models import Branch
+from lrb.core.exceptions import AppPermissionDeniedError, AppValidationError, BusinessRuleViolationError
+from lrb.core.money.amounts import quantize_money
+from lrb.core.quantity import quantize_unit_cost
+from lrb.inventory.models import MovementType, StockItem, StockMovement
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+from lrb.inventory.services.reverse_stock_movement import reverse_stock_movement
+from lrb.products.models import Product
+from lrb.recipes.selectors.list_recipes import recipes_for_branch
+from lrb.recipes.services.consume_recipe import consume_recipe
+from lrb.sales.models import LineStatus, Order, OrderKind, OrderLine, OrderStatus
+from lrb.sales.services._common import lock_currency, lock_open_order, require_open_shift, require_own_tab
+
+MAX_LINES = 50
+MAX_QUANTITY = 999
+_REFERENCE = "order_line"
+
+
+def _lock_stock(ids) -> None:
+    list(StockItem.objects.select_for_update().filter(pk__in=ids).order_by("pk"))
+
+
+def _recompute(order) -> None:
+    order.total = order.lines.exclude(status=LineStatus.CANCELLED).aggregate(t=Sum("total"))["t"] or 0
+    if order.paid > order.total:
+        raise BusinessRuleViolationError(message="More has been paid than the bill would be. A refund is needed first.")
+    if order.total == 0:
+        order.status = OrderStatus.CANCELLED
+    else:
+        order.status = OrderStatus.PAID if order.paid == order.total else OrderStatus.OPEN
+    order.save(update_fields=["total", "status", "updated_at"])
+
+
+def _append_lines(*, order, lines: list[dict], batch_id, actor, currency: str) -> None:
+    """Price, save and deduct stock for new lines. The caller holds the transaction."""
+    if not lines or len(lines) > MAX_LINES:
+        raise AppValidationError(message=f"Send between 1 and {MAX_LINES} items.", field="lines")
+    for line in lines:
+        if not 1 <= line["quantity"] <= MAX_QUANTITY:
+            raise AppValidationError(message=f"Quantity must be 1 to {MAX_QUANTITY}.", field="quantity")
+
+    scope = {"company_id": order.company_id, "branch_id": order.branch_id}
+    ids = {str(line["product_id"]) for line in lines}
+    # Prices come from the database, never from the client.
+    products = {str(p.pk): p for p in Product.objects.filter(pk__in=ids, is_active=True, **scope)}
+    if len(products) != len(ids):
+        raise AppValidationError(message="An item is no longer on the menu.", field="lines")
+
+    company_id, branch_id = str(order.company_id), str(order.branch_id)
+    recipes = recipes_for_branch(company_id=company_id, branch_id=branch_id).filter(product_id__in=ids)
+    # Lock EVERY ingredient of the whole ticket before deducting any, or two tills can deadlock.
+    _lock_stock({l.raw_material.stock_item_id for r in recipes for l in r.lines.all()})
+
+    for line in lines:
+        product = products[str(line["product_id"])]
+        row = OrderLine.objects.create(
+            order=order, product=product, name=product.name, unit_price=product.price,
+            quantity=line["quantity"], batch_id=batch_id,
+            total=quantize_money(product.price * line["quantity"], currency=currency),
+            note=(line.get("note") or "").strip()[:200],
+        )
+        try:
+            cogs = consume_recipe(
+                company_id=company_id, branch_id=branch_id, product_id=product.pk,
+                portions=line["quantity"], reference_type=_REFERENCE, reference_id=row.pk, user=actor,
+            )
+        except BusinessRuleViolationError as e:
+            raise BusinessRuleViolationError(message=f"{product.name}: {e.message}")
+        if cogs:
+            row.cogs = quantize_unit_cost(cogs)
+            row.save(update_fields=["cogs", "updated_at"])
+
+
+@transaction.atomic
+def create_order(
+    *, company, branch, served_by, operator, request_id, lines: list[dict],
+    kind: str = OrderKind.DINE_IN, label: str = "",
+) -> Order:
+    # NO KEY UPDATE: serialises numbering without blocking rows that merely reference the branch.
+    Branch.objects.select_for_update(no_key=True).get(pk=branch.pk, company=company)
+    existing = Order.objects.filter(company=company, branch=branch, request_id=request_id).first()
+    if existing:
+        return existing
+    if kind not in OrderKind.values:
+        raise AppValidationError(message="Unknown order type.", field="kind")
+
+    currency = lock_currency(company.pk)
+    shift = require_open_shift(company_id=company.pk, branch_id=branch.pk)
+    last = Order.objects.filter(branch=branch).aggregate(n=Max("number"))["n"] or 0
+    order = Order.objects.create(
+        company=company, branch=branch, shift=shift, number=last + 1, kind=kind,
+        label=(label or "").strip()[:80], served_by=served_by, created_by=operator, request_id=request_id,
+    )
+    _append_lines(order=order, lines=lines, batch_id=request_id, actor=served_by, currency=currency)
+    _recompute(order)
+    return order
+
+
+@transaction.atomic
+def add_lines(
+    *, company_id, branch_id, order_id, actor, request_id, lines: list[dict], manage_all: bool = False,
+) -> Order:
+    currency = lock_currency(company_id)
+    require_open_shift(company_id=company_id, branch_id=branch_id)
+    order = lock_open_order(company_id=company_id, branch_id=branch_id, order_id=order_id)
+    require_own_tab(order=order, actor=actor, manage_all=manage_all)
+    if order.lines.filter(batch_id=request_id).exists():
+        return order  # a retry of a request that already succeeded
+    if order.status != OrderStatus.OPEN:
+        raise BusinessRuleViolationError(message="This bill is already paid. Open a new tab.")
+    _append_lines(order=order, lines=lines, batch_id=request_id, actor=actor, currency=currency)
+    _recompute(order)
+    return order
+
+
+@transaction.atomic
+def cancel_line(
+    *, company_id, branch_id, line_id, actor, reason: str,
+    can_void: bool = False, manage_all: bool = False,
+) -> Order:
+    """Kitchen not started: the ingredients go back. Started: they are recorded as wastage."""
+    reason = (reason or "").strip()[:200]
+    if len(reason) < 3:
+        raise AppValidationError(message="Say why this item is being cancelled.", field="reason")
+    lock_currency(company_id)
+    found = OrderLine.objects.filter(
+        pk=line_id, order__company_id=company_id, order__branch_id=branch_id
+    ).values_list("order_id", flat=True).first()
+    if found is None:
+        raise AppValidationError(message="Item not found.", field="line_id")
+    order = lock_open_order(company_id=company_id, branch_id=branch_id, order_id=found)
+    require_own_tab(order=order, actor=actor, manage_all=manage_all)
+    line = order.lines.get(pk=line_id)
+    if line.status == LineStatus.CANCELLED:
+        return order
+    started = line.status != LineStatus.NEW
+    if started and not can_void:
+        raise AppPermissionDeniedError("The kitchen already started this. You need permission to void it.")
+
+    movements = list(StockMovement.objects.filter(
+        company_id=company_id, branch_id=branch_id, reference_type=_REFERENCE,
+        reference_id=line.pk, movement_type=MovementType.USAGE,
+    ))
+    _lock_stock({m.stock_item_id for m in movements})
+    for movement in movements:
+        reverse_stock_movement(
+            movement_id=movement.pk, company_id=str(company_id), branch_id=str(branch_id),
+            note=reason, user=actor,
+        )
+        if started:  # the food exists and is thrown away: move it from "sold" to "wasted"
+            post_stock_movement(
+                company_id=str(company_id), branch_id=str(branch_id),
+                stock_item_id=movement.stock_item_id, movement_type=MovementType.WASTAGE,
+                quantity=abs(movement.quantity), reference_type=_REFERENCE, reference_id=line.pk,
+                note=reason, user=actor,
+            )
+
+    line.status = LineStatus.CANCELLED
+    line.wasted = started and bool(movements)
+    line.cogs = 0
+    line.cancelled_by = actor
+    line.cancel_reason = reason
+    line.save(update_fields=["status", "wasted", "cogs", "cancelled_by", "cancel_reason", "updated_at"])
+    _recompute(order)
+    return order
+-> payments.py -> import re
+
+from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.sales.models import Order, OrderStatus, Payment, PaymentMethod
+from lrb.sales.services._common import lock_currency, lock_open_order, require_open_shift
+
+_MPESA_CODE = re.compile(r"^[A-Z0-9]{8,12}$")
+
+
+@transaction.atomic
+def take_payment(
+    *, company_id, branch_id, order_id, received_by, request_id, method: str, amount, reference: str = "",
+) -> Order:
+    currency = lock_currency(company_id)
+    previous = Payment.objects.filter(
+        company_id=company_id, branch_id=branch_id, request_id=request_id
+    ).first()
+    if previous:
+        return previous.order
+    shift = require_open_shift(company_id=company_id, branch_id=branch_id)
+    order = lock_open_order(company_id=company_id, branch_id=branch_id, order_id=order_id)
+    if order.status != OrderStatus.OPEN:
+        raise BusinessRuleViolationError(message="This bill is already paid.")
+    if method not in PaymentMethod.values:
+        raise AppValidationError(message="Choose a payment method.", field="method")
+    amount = validate_money_amount(amount=amount, currency=currency)
+    if amount <= 0 or amount > order.total - order.paid:
+        raise AppValidationError(message="Pay more than zero and no more than the balance.", field="amount")
+    reference = (reference or "").strip().upper()[:40]
+    if method == PaymentMethod.MPESA and not _MPESA_CODE.match(reference):
+        raise AppValidationError(message="Enter the M-Pesa transaction code.", field="reference")
+
+    try:
+        with transaction.atomic():
+            Payment.objects.create(
+                company_id=company_id, branch_id=branch_id, order=order, shift=shift, method=method,
+                amount=amount, reference=reference, received_by=received_by, request_id=request_id,
+            )
+    except IntegrityError:
+        raise BusinessRuleViolationError(message="That transaction code has already been used.")
+
+    order.paid += amount
+    if order.paid == order.total:
+        order.status = OrderStatus.PAID
+    order.save(update_fields=["paid", "status", "updated_at"])
+    return order
+ ->shifts.py -> from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+
+from lrb.branches.models import Branch
+from lrb.core.exceptions import AppPermissionDeniedError, AppValidationError, BusinessRuleViolationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.sales.models import PaymentMethod, Shift, ShiftAmount
+from lrb.sales.selectors.sales import shift_takings
+from lrb.sales.services._common import lock_currency
+
+
+def _clean_amounts(rows: list[dict], *, currency: str) -> dict:
+    cleaned = {}
+    for row in rows:
+        if row["method"] not in PaymentMethod.values or row["method"] in cleaned:
+            raise AppValidationError(message="Give each payment method once.", field="amounts")
+        cleaned[row["method"]] = validate_money_amount(
+            amount=row["amount"], currency=currency, field=row["method"]
+        )
+    return cleaned
+
+
+@transaction.atomic
+def open_shift(*, company, branch, user, amounts: list[dict]) -> Shift:
+    Branch.objects.select_for_update(no_key=True).get(pk=branch.pk, company=company)
+    if Shift.objects.filter(branch=branch, closed_at__isnull=True).exists():
+        raise BusinessRuleViolationError(message="A shift is already open in this branch.")
+    opening = _clean_amounts(amounts, currency=lock_currency(company.pk))
+    last = Shift.objects.filter(branch=branch).aggregate(n=Max("number"))["n"] or 0
+    shift = Shift.objects.create(
+        company=company, branch=branch, number=last + 1, opened_by=user, opened_at=timezone.now()
+    )
+    ShiftAmount.objects.bulk_create(
+        [ShiftAmount(shift=shift, method=m, opening=opening.get(m, 0)) for m in PaymentMethod.values]
+    )
+    return shift
+
+
+@transaction.atomic
+def close_shift(
+    *, company_id, branch_id, shift_id, user, counted: list[dict], note: str = "", close_any: bool = False,
+) -> Shift:
+    currency = lock_currency(company_id)
+    shift = (
+        Shift.objects.select_for_update()
+        .filter(pk=shift_id, company_id=company_id, branch_id=branch_id)
+        .first()
+    )
+    if shift is None:
+        raise AppValidationError(message="Shift not found.", field="shift_id")
+    if shift.closed_at:
+        raise BusinessRuleViolationError(message="This shift is already closed.")
+    if shift.opened_by_id != user.pk and not close_any:
+        raise AppPermissionDeniedError("Only the person who opened this shift can close it.")
+    counts = _clean_amounts(counted, currency=currency)
+    if set(counts) != set(PaymentMethod.values):
+        raise AppValidationError(message="Count every payment method, even if it is zero.", field="amounts")
+
+    takings = shift_takings(shift=shift)
+    for row in shift.amounts.all():
+        row.expected = row.opening + takings.get(row.method, 0)
+        row.counted = counts[row.method]
+        row.save(update_fields=["expected", "counted", "updated_at"])
+    shift.closed_at = timezone.now()
+    shift.closed_by = user
+    shift.note = (note or "").strip()[:500]
+    shift.save(update_fields=["closed_at", "closed_by", "note", "updated_at"])
+    return shift
+-> graphql -> types.py -> from datetime import datetime
+from decimal import Decimal
+from typing import List, Optional
+from uuid import UUID
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class MenuItemType:
+    id: strawberry.ID
+    name: str
+    price: Decimal
+    portions_left: Optional[int]
+
+
+@strawberry.type
+class MenuType:
+    currency: str
+    decimals: int
+    items: List[MenuItemType]
+
+
+@strawberry.type
+class OrderLineType:
+    id: strawberry.ID
+    name: str
+    quantity: int
+    unit_price: Decimal
+    total: Decimal
+    status: str
+    note: str
+
+
+@strawberry.type
+class OrderType:
+    id: strawberry.ID
+    number: int
+    kind: str
+    label: str
+    status: str
+    total: Decimal
+    paid: Decimal
+    waiter: str
+    mine: bool
+    created_at: datetime
+    lines: List[OrderLineType]
+
+
+@strawberry.type
+class ShiftAmountType:
+    method: str
+    opening: Decimal
+    expected: Optional[Decimal]
+    counted: Optional[Decimal]
+
+
+@strawberry.type
+class ShiftType:
+    id: strawberry.ID
+    number: int
+    opened_by: str
+    opened_at: datetime
+    closed_by: Optional[str]
+    closed_at: Optional[datetime]
+    note: str
+    amounts: List[ShiftAmountType]
+
+
+@strawberry.input
+class OrderLineInput:
+    product_id: strawberry.ID
+    quantity: int
+    note: str = ""
+
+
+@strawberry.input
+class CreateOrderInput:
+    request_id: UUID
+    lines: List[OrderLineInput]
+    kind: str = "dine_in"
+    label: str = ""
+    acting_token: Optional[str] = None
+
+
+@strawberry.input
+class AddOrderLinesInput:
+    order_id: strawberry.ID
+    request_id: UUID
+    lines: List[OrderLineInput]
+    acting_token: Optional[str] = None
+
+
+@strawberry.input
+class CancelOrderLineInput:
+    line_id: strawberry.ID
+    reason: str
+    acting_token: Optional[str] = None
+
+
+@strawberry.input
+class TakePaymentInput:
+    order_id: strawberry.ID
+    request_id: UUID
+    method: str
+    amount: Decimal
+    reference: str = ""
+    acting_token: Optional[str] = None
+
+
+@strawberry.input
+class MethodAmountInput:
+    method: str
+    amount: Decimal
+
+
+@strawberry.type
+class SalesPayload:
+    success: bool
+    errors: List[MutationError] = strawberry.field(default_factory=list)
+    order: Optional[OrderType] = None
+-> mappers.py -> from lrb.sales.graphql.types import OrderLineType, OrderType, ShiftAmountType, ShiftType
+from lrb.sales.models import PaymentMethod
+
+
+def _name(user) -> str:
+    return f"{user.first_name} {user.last_name}".strip()
+
+
+def order_type(order, *, viewer_id=None) -> OrderType:
+    return OrderType(
+        id=order.pk, number=order.number, kind=order.kind, label=order.label, status=order.status,
+        total=order.total, paid=order.paid, waiter=_name(order.served_by),
+        mine=order.served_by_id == viewer_id, created_at=order.created_at,
+        lines=[
+            OrderLineType(
+                id=l.pk, name=l.name, quantity=l.quantity, unit_price=l.unit_price,
+                total=l.total, status=l.status, note=l.note,
+            )
+            for l in order.lines.all()
+        ],
+    )
+
+
+def shift_type(shift) -> ShiftType:
+    order = list(PaymentMethod.values)
+    return ShiftType(
+        id=shift.pk, number=shift.number, opened_by=_name(shift.opened_by), opened_at=shift.opened_at,
+        closed_by=_name(shift.closed_by) if shift.closed_by else None, closed_at=shift.closed_at,
+        note=shift.note,
+        amounts=[
+            ShiftAmountType(method=a.method, opening=a.opening, expected=a.expected, counted=a.counted)
+            for a in sorted(shift.amounts.all(), key=lambda a: order.index(a.method))
+        ],
+    )
+ ->  queries.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import AppPermissionDeniedError
+from lrb.core.money.company import get_company_currency
+from lrb.pos.guards import get_pos_context
+from lrb.pos.permissions import STATION_PERMISSION
+from lrb.sales.graphql.mappers import order_type, shift_type
+from lrb.sales.graphql.types import MenuItemType, MenuType, OrderType, ShiftType
+from lrb.sales.models import OrderStatus
+from lrb.sales.selectors.sales import list_kitchen_orders, list_menu, list_orders, list_shifts
+
+
+def _pos(info, *codenames):
+    """A POS session holding any of these, or running a shared terminal."""
+    ctx = get_pos_context(info)
+    if not any(user_has_permission(user=ctx.user, codename=c) for c in (*codenames, STATION_PERMISSION)):
+        raise AppPermissionDeniedError(f"Missing permission: {codenames[0]}")
+    return ctx
+
+
+@strawberry.type
+class SalesQuery:
+    @strawberry.field
+    def pos_menu(self, info: strawberry.Info) -> MenuType:
+        ctx = _pos(info, "pos.sell", "pos.take_payment", "pos.manage_shift")
+        currency = get_company_currency(company_id=ctx.user.company_id)
+        return MenuType(
+            currency=currency.code, decimals=currency.decimals,
+            items=[
+                MenuItemType(id=p.pk, name=p.name, price=p.price, portions_left=left)
+                for p, left in list_menu(company_id=ctx.user.company_id, branch_id=ctx.branch_id)
+            ],
+        )
+
+    @strawberry.field
+    def pos_orders(self, info: strawberry.Info, status: str = "open") -> List[OrderType]:
+        ctx = _pos(info, "pos.sell", "pos.take_payment")
+        rows = list_orders(company_id=ctx.user.company_id, branch_id=ctx.branch_id).filter(status=status)
+        # A waiter's own phone shows their own tabs; cashiers and shared terminals see the branch.
+        sees_all = any(
+            user_has_permission(user=ctx.user, codename=c)
+            for c in (STATION_PERMISSION, "pos.take_payment", "sales.manage_all_tabs")
+        )
+        if not sees_all:
+            rows = rows.filter(served_by=ctx.user)
+        if status != OrderStatus.OPEN:
+            rows = rows[:50]
+        return [order_type(o, viewer_id=ctx.user.pk) for o in rows]
+
+    @strawberry.field
+    def pos_kitchen_orders(self, info: strawberry.Info) -> List[OrderType]:
+        ctx = _pos(info, "pos.view_kitchen", "pos.sell")
+        rows = list_kitchen_orders(company_id=ctx.user.company_id, branch_id=ctx.branch_id)
+        return [order_type(o, viewer_id=ctx.user.pk) for o in rows]
+
+    @strawberry.field
+    def pos_shift(self, info: strawberry.Info) -> Optional[ShiftType]:
+        ctx = _pos(info, "pos.manage_shift", "pos.sell", "pos.take_payment")
+        # `expected` is stored only at close, so the person counting can't see the target.
+        shift = list_shifts(company_id=ctx.user.company_id, branch_id=ctx.branch_id).filter(
+            closed_at__isnull=True
+        ).first()
+        return shift_type(shift) if shift else None
+
+    @strawberry.field
+    @require_permission("sales.view_sales")
+    def sales_orders(self, info: strawberry.Info, limit: int = 50, offset: int = 0) -> List[OrderType]:
+        user = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=user)
+        start, size = max(offset, 0), min(max(limit, 1), 100)
+        rows = list_orders(company_id=user.company_id, branch_id=branch.pk)[start : start + size]
+        return [order_type(o) for o in rows]
+
+    @strawberry.field
+    @require_permission("sales.view_sales")
+    def sales_shifts(self, info: strawberry.Info, limit: int = 30) -> List[ShiftType]:
+        user = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=user)
+        rows = list_shifts(company_id=user.company_id, branch_id=branch.pk)[: min(max(limit, 1), 100)]
+        return [shift_type(s) for s in rows]
+-> mutations.py -> from dataclasses import asdict
+from typing import List
+
+import strawberry
+
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.core.exceptions import AppPermissionDeniedError, ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.pos.guards import get_pos_context
+from lrb.pos.services.acting import resolve_served_by
+from lrb.sales.graphql.mappers import order_type
+from lrb.sales.graphql.types import (
+    AddOrderLinesInput,
+    CancelOrderLineInput,
+    CreateOrderInput,
+    MethodAmountInput,
+    SalesPayload,
+    TakePaymentInput,
+)
+from lrb.sales.services.kitchen import advance_order
+from lrb.sales.services.orders import add_lines, cancel_line, create_order
+from lrb.sales.services.payments import take_payment
+from lrb.sales.services.shifts import close_shift, open_shift
+
+
+def _has(user, codename: str) -> bool:
+    return user_has_permission(user=user, codename=codename)
+
+
+def _require(user, codename: str) -> None:
+    if not _has(user, codename):
+        raise AppPermissionDeniedError(f"Missing permission: {codename}")
+
+
+def _actor(info, ctx, token, codename: str):
+    """The waiter this action is recorded under, who must hold `codename` themselves."""
+    actor = resolve_served_by(
+        request=info.context.request, operator=ctx.user, device=ctx.device, acting_token=token
+    )
+    _require(actor, codename)
+    return actor
+
+
+def _run(action) -> SalesPayload:
+    # Errors are returned (with their code, e.g. ACTING_PIN_REQUIRED), never raised.
+    try:
+        result = action()
+    except ApplicationError as e:
+        return SalesPayload(success=False, errors=[format_application_error(e)])
+    order, viewer_id = result if result else (None, None)
+    return SalesPayload(success=True, order=order_type(order, viewer_id=viewer_id) if order else None)
+
+
+@strawberry.type
+class SalesMutation:
+    @strawberry.mutation
+    def pos_create_order(self, info: strawberry.Info, input: CreateOrderInput) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            actor = _actor(info, ctx, input.acting_token, "pos.sell")
+            order = create_order(
+                company=ctx.user.company, branch=ctx.device.branch, served_by=actor, operator=ctx.user,
+                request_id=input.request_id, kind=input.kind, label=input.label,
+                lines=[asdict(l) for l in input.lines],
+            )
+            return order, actor.pk
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_add_order_lines(self, info: strawberry.Info, input: AddOrderLinesInput) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            actor = _actor(info, ctx, input.acting_token, "pos.sell")
+            order = add_lines(
+                company_id=ctx.user.company_id, branch_id=ctx.branch_id, order_id=input.order_id,
+                actor=actor, request_id=input.request_id, lines=[asdict(l) for l in input.lines],
+                manage_all=_has(actor, "sales.manage_all_tabs"),
+            )
+            return order, actor.pk
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_cancel_order_line(self, info: strawberry.Info, input: CancelOrderLineInput) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            actor = _actor(info, ctx, input.acting_token, "pos.sell")
+            order = cancel_line(
+                company_id=ctx.user.company_id, branch_id=ctx.branch_id, line_id=input.line_id,
+                actor=actor, reason=input.reason, can_void=_has(actor, "sales.void_order"),
+                manage_all=_has(actor, "sales.manage_all_tabs"),
+            )
+            return order, actor.pk
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_take_payment(self, info: strawberry.Info, input: TakePaymentInput) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            actor = _actor(info, ctx, input.acting_token, "pos.take_payment")
+            order = take_payment(
+                company_id=ctx.user.company_id, branch_id=ctx.branch_id, order_id=input.order_id,
+                received_by=actor, request_id=input.request_id, method=input.method,
+                amount=input.amount, reference=input.reference,
+            )
+            return order, actor.pk
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_advance_order(
+        self, info: strawberry.Info, order_id: strawberry.ID, from_status: str
+    ) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            # Cooking steps belong to the kitchen; carrying the plate out belongs to the floor.
+            _require(ctx.user, "pos.sell" if from_status == "ready" else "pos.view_kitchen")
+            advance_order(
+                company_id=ctx.user.company_id, branch_id=ctx.branch_id,
+                order_id=order_id, from_status=from_status,
+            )
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_open_shift(self, info: strawberry.Info, amounts: List[MethodAmountInput]) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            _require(ctx.user, "pos.manage_shift")
+            open_shift(
+                company=ctx.user.company, branch=ctx.device.branch, user=ctx.user,
+                amounts=[asdict(a) for a in amounts],
+            )
+
+        return _run(action)
+
+    @strawberry.mutation
+    def pos_close_shift(
+        self, info: strawberry.Info, shift_id: strawberry.ID,
+        counted: List[MethodAmountInput], note: str = "",
+    ) -> SalesPayload:
+        def action():
+            ctx = get_pos_context(info)
+            _require(ctx.user, "pos.manage_shift")
+            close_shift(
+                company_id=ctx.user.company_id, branch_id=ctx.branch_id, shift_id=shift_id, user=ctx.user,
+                counted=[asdict(a) for a in counted], note=note,
+                close_any=_has(ctx.user, "sales.close_any_shift"),
+            )
+
+        return _run(action)
