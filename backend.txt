@@ -4426,6 +4426,7 @@ TENANT_APPS = [
     "lrb.recipes.apps.RecipesConfig",
     "lrb.sales.apps.SalesConfig",
     "lrb.products.apps.ProductsConfig",
+    "lrb.customers.apps.CustomersConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
 ]
@@ -6608,6 +6609,7 @@ from lrb.inventory.permissions import PERMISSION_REGISTRY as INVENTORY_PERMISSIO
 from lrb.recipes.permissions import PERMISSION_REGISTRY as RECIPES_PERMISSIONS
 from lrb.purchasing.permissions import PERMISSION_REGISTRY as PURCHASING_PERMISSIONS
 from lrb.sales.permissions import PERMISSION_REGISTRY as SALES_PERMISSIONS
+from lrb.customers.permissions import PERMISSION_REGISTRY as CUSTOMERS_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
@@ -6615,7 +6617,9 @@ PERMISSION_REGISTRY = [
     *RECIPES_PERMISSIONS,
     *PURCHASING_PERMISSIONS,
     *SALES_PERMISSIONS,
+    *CUSTOMERS_PERMISSIONS,
 ]
+
 
 ->  decorators.py -> from functools import wraps
 
@@ -12772,6 +12776,8 @@ from lrb.recipes.graphql.mutations import RecipeMutation
 from lrb.recipes.graphql.queries import RecipeQuery
 from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
+from lrb.customers.graphql.queries import CustomerQuery
+from lrb.customers.graphql.mutations import CustomerMutation
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -12796,6 +12802,7 @@ class Query(
     PurchasingQuery,
     SalesQuery,
     ProductQuery,
+    CustomerQuery,
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
@@ -12816,12 +12823,12 @@ class Mutation(
     RecipeMutation,
     SalesMutation,
     ProductMutation,
+    CustomerMutation,
     PosMutation,
 ):
     pass
 
 schema = strawberry.Schema(query=Query, mutation=Mutation, extensions=[RateLimitExtension])
-
 
 -> urls_public.py -> from django.conf import settings
 from django.conf.urls.static import static
@@ -18196,3 +18203,228 @@ class SalesMutation:
             )
 
         return _run(action)
+
+
+
+
+--------------------------------------------------------------------------------------------
+
+CUSTOMERS APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import MoneyField
+
+
+class Customer(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="customers")
+    name = models.CharField(max_length=120)
+    phone = models.CharField(max_length=20)
+    credit_limit = MoneyField(default=0)
+
+    class Meta:
+        ordering = ["name", "pk"]
+        constraints = [models.UniqueConstraint(fields=["company", "phone"], name="unique_customer_phone")]
+
+
+class CreditEntry(BaseModel):
+    """Append-only. Positive = customer owes more, negative = repayment."""
+
+    customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="entries")
+    amount = MoneyField()
+    note = models.CharField(max_length=200)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["customer", "request_id"], name="unique_credit_request"),
+            models.CheckConstraint(condition=~Q(amount=0), name="credit_amount_not_zero"),
+        ]
+ -> permissions.py -> PERMISSION_REGISTRY = [
+    ("customers.view_customer", "Can view customers and balances", "customers"),
+    ("customers.manage_customer", "Can add customers and set credit limits", "customers"),
+    ("customers.give_credit", "Can record a debt", "customers"),
+    ("customers.receive_repayment", "Can record a repayment", "customers"),
+]
+ -> apps.py -> from django.apps import AppConfig
+
+
+class CustomersConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.customers"
+    label = "customers"
+
+    def ready(self):
+        from lrb.core.money.usage import register_money_usage
+        from lrb.customers.models import Customer
+        from lrb.customers.services.convert_money import convert_customer_money
+
+        register_money_usage(
+            name="customers",
+            has_data=lambda *, company: Customer.objects.filter(company=company).exists(),
+            convert=convert_customer_money,
+        )
+-> selectors -> get_credit_entry.py -> from lrb.customers.models import CreditEntry, Customer
+
+
+def get_credit_entry(*, customer: Customer, request_id) -> CreditEntry | None:
+    return customer.entries.filter(request_id=request_id).first()
+-> get_customer_balance.py -> from django.db.models import Sum
+
+from lrb.customers.models import Customer
+
+
+def get_customer_balance(*, customer: Customer):
+    return customer.entries.aggregate(s=Sum("amount"))["s"] or 0
+-> get_customer_by_phone.py -> from lrb.core.tenancy import require_company_id
+from lrb.customers.models import Customer
+
+
+def get_customer_by_phone(*, company_id, phone: str) -> Customer | None:
+    return Customer.objects.filter(company_id=require_company_id(company_id), phone=phone).first()
+-> get_customer.py -> from lrb.core.tenancy import require_company_id
+from lrb.customers.models import Customer
+
+
+def get_customer_for_update(*, company_id, customer_id) -> Customer | None:
+    """Locks the row. Call only inside a transaction."""
+    return (
+        Customer.objects.select_for_update()
+        .filter(pk=customer_id, company_id=require_company_id(company_id))
+        .first()
+    )
+-> list_customers.py -> from django.db.models import Sum, Value
+from django.db.models.functions import Coalesce
+
+from lrb.core.models.fields import MoneyField
+from lrb.core.tenancy import require_company_id
+from lrb.customers.models import Customer
+
+
+def list_customers(*, company_id):
+    return Customer.objects.filter(company_id=require_company_id(company_id)).annotate(
+        balance=Coalesce(Sum("entries__amount"), Value(0), output_field=MoneyField())
+    )
+-> list_money_rows.py -> from lrb.core.tenancy import require_company_id
+from lrb.customers.models import CreditEntry, Customer
+
+
+def list_customers_for_update(*, company_id):
+    return Customer.objects.select_for_update().filter(company_id=require_company_id(company_id))
+
+
+def list_credit_entries(*, customer: Customer):
+    return customer.entries.all()
+-> graphql -> types.py -> from decimal import Decimal
+
+import strawberry
+
+
+@strawberry.type
+class CustomerType:
+    id: strawberry.ID
+    name: str
+    phone: str
+    credit_limit: Decimal
+    balance: Decimal
+-> inputs.py -> import uuid
+from decimal import Decimal
+
+import strawberry
+
+
+@strawberry.input
+class CreateCustomerInput:
+    name: str
+    phone: str
+    credit_limit: Decimal
+
+
+@strawberry.input
+class CreditEntryInput:
+    customer_id: strawberry.ID
+    amount: Decimal
+    note: str
+    request_id: uuid.UUID
+->  payloads.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class CustomerPayload:
+    success: bool
+    errors: Optional[List[MutationError]] = None
+->queries.py -> from typing import List
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.customers.graphql.types import CustomerType
+from lrb.customers.selectors.list_customers import list_customers
+
+
+@strawberry.type
+class CustomerQuery:
+    @strawberry.field
+    @require_permission("customers.view_customer")
+    def customers(self, info: strawberry.Info) -> List[CustomerType]:
+        user = get_current_user_or_raise(info)
+        return [
+            CustomerType(id=c.pk, name=c.name, phone=c.phone, credit_limit=c.credit_limit, balance=c.balance)
+            for c in list_customers(company_id=user.company_id)
+        ]
+-> mutations.py -> from dataclasses import asdict
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.customers.graphql.inputs import CreateCustomerInput, CreditEntryInput
+from lrb.customers.graphql.payloads import CustomerPayload
+from lrb.customers.services.create_customer import create_customer
+from lrb.customers.services.record_credit_entry import record_credit_entry
+
+
+def _run(action) -> CustomerPayload:
+    try:
+        action()
+        return CustomerPayload(success=True)
+    except ApplicationError as e:
+        return CustomerPayload(success=False, errors=[format_application_error(e)])
+
+
+def _record(info, input: CreditEntryInput, *, repayment: bool) -> CustomerPayload:
+    user = get_current_user_or_raise(info)
+    return _run(lambda: record_credit_entry(
+        company_id=user.company_id, user=user, repayment=repayment, **asdict(input)))
+
+
+@strawberry.type
+class CustomerMutation:
+    @strawberry.mutation
+    @require_permission("customers.manage_customer")
+    def create_customer(self, info: strawberry.Info, input: CreateCustomerInput) -> CustomerPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: create_customer(company=user.company, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("customers.give_credit")
+    def record_customer_debt(self, info: strawberry.Info, input: CreditEntryInput) -> CustomerPayload:
+        return _record(info, input, repayment=False)
+
+    @strawberry.mutation
+    @require_permission("customers.receive_repayment")
+    def record_customer_repayment(self, info: strawberry.Info, input: CreditEntryInput) -> CustomerPayload:
+        return _record(info, input, repayment=True)
