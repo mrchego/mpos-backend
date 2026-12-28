@@ -8,7 +8,7 @@ from lrb.core.money.amounts import validate_money_amount
 from lrb.sales.models import PaymentMethod, Shift, ShiftAmount
 from lrb.sales.selectors.sales import shift_takings
 from lrb.sales.services._common import lock_currency
-
+from lrb.accounting.selectors.list_expenses import till_expenses
 
 def _clean_amounts(rows: list[dict], *, currency: str) -> dict:
     cleaned = {}
@@ -58,8 +58,9 @@ def close_shift(
         raise AppValidationError(message="Count every payment method, even if it is zero.", field="amounts")
 
     takings = shift_takings(shift=shift)
+    spent = till_expenses(shift=shift)
     for row in shift.amounts.all():
-        row.expected = row.opening + takings.get(row.method, 0)
+        row.expected = row.opening + takings.get(row.method, 0) - spent.get(row.method, 0)
         row.counted = counts[row.method]
         row.save(update_fields=["expected", "counted", "updated_at"])
     shift.closed_at = timezone.now()

@@ -19026,3 +19026,422 @@ class CustomerMutation:
     def pay_debt_from_wallet(self, info: strawberry.Info, input: inputs.PayFromWalletInput) -> CustomerPayload:
         user = get_current_user_or_raise(info)
         return _run(lambda: pay_debt_from_wallet(company_id=user.company_id, user=user, **asdict(input)))
+
+
+--------------------------------------------------------------------------------------------
+
+ACCOUNTING APP
+
+--------------------------------------------------------------------------------------------
+models.py  -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import MoneyField
+
+
+class ExpenseCategory(models.TextChoices):
+    RENT = "rent", "Rent"
+    SALARIES = "salaries", "Salaries"
+    UTILITIES = "utilities", "Utilities"
+    FUEL = "fuel", "Charcoal and gas"
+    TRANSPORT = "transport", "Transport"
+    REPAIRS = "repairs", "Repairs"
+    OTHER = "other", "Other"
+
+
+def _fk(to, **kwargs):
+    return models.ForeignKey(to, on_delete=models.PROTECT, related_name="+", **kwargs)
+
+
+class CostCenter(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="cost_centers")
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["company", "name"], name="unique_cost_center")]
+
+
+class ExpenseBase(BaseModel):
+    company = _fk("company.Company")
+    branch = _fk("branches.Branch")
+    cost_center = _fk(CostCenter, null=True, blank=True)
+    category = models.CharField(max_length=12, choices=ExpenseCategory.choices)
+    description = models.CharField(max_length=200)
+    amount = MoneyField()
+
+    class Meta:
+        abstract = True
+
+
+class Expense(ExpenseBase):
+    """Never edited or deleted. A mistake is voided."""
+
+    method = models.CharField(max_length=10)
+    spent_on = models.DateField()
+    shift = _fk("sales.Shift", null=True, blank=True)  # set only when paid from the till
+    created_by = _fk(settings.AUTH_USER_MODEL)
+    request_id = models.UUIDField()
+    voided_at = models.DateTimeField(null=True, blank=True)
+    voided_by = _fk(settings.AUTH_USER_MODEL, null=True, blank=True)
+    void_reason = models.CharField(max_length=200, blank=True, default="")
+
+    class Meta:
+        ordering = ["-spent_on", "-created_at"]
+        indexes = [models.Index(fields=["branch", "spent_on"], name="expense_branch_day_idx")]
+        constraints = [
+            models.UniqueConstraint(fields=["company", "request_id"], name="unique_expense_request"),
+            models.CheckConstraint(condition=Q(amount__gt=0), name="expense_amount_gt_0"),
+        ]
+
+
+class RecurringExpense(ExpenseBase):
+    """A monthly bill. Nothing is posted until someone confirms it was paid."""
+
+    next_due = models.DateField()
+    day_of_month = models.PositiveSmallIntegerField()  # stops 31 Jan -> 28 Feb -> 28 Mar drift
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["next_due"]
+
+-> permissions.py -> PERMISSION_REGISTRY = [
+    ("accounting.view_expense", "Can view expenses", "accounting"),
+    ("accounting.add_expense", "Can record an expense", "accounting"),
+    ("accounting.void_expense", "Can void an expense", "accounting"),
+    ("accounting.manage_setup", "Can manage cost centres and recurring bills", "accounting"),
+    ("accounting.view_profit_loss", "Can view profit and loss", "accounting"),
+]
+-> apps.py -> from django.apps import AppConfig
+
+
+class AccountingConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.accounting"
+    label = "accounting"
+
+    def ready(self):
+        from lrb.accounting.models import Expense, RecurringExpense
+        from lrb.accounting.services.convert_money import convert_accounting_money
+        from lrb.core.money.usage import register_money_usage
+
+        register_money_usage(
+            name="accounting",
+            has_data=lambda *, company: (
+                Expense.objects.filter(company=company).exists()
+                or RecurringExpense.objects.filter(company=company).exists()
+            ),
+            convert=convert_accounting_money,
+        )
+-> selectors -> get_profit_loss.py ->  from decimal import Decimal
+
+from django.db.models import DecimalField, ExpressionWrapper, F, Q, Sum
+
+from lrb.accounting.selectors.list_expenses import list_expenses
+from lrb.core.clock.ranges import apply_date_range
+from lrb.inventory.models import MovementType, StockMovement
+from lrb.sales.models import LineStatus, OrderLine, OrderStatus
+
+
+def get_profit_loss(*, company_id, branch_id, date_range=None) -> dict:
+    zero = Decimal(0)
+    expenses = list_expenses(company_id=company_id, branch_id=branch_id, date_range=date_range)
+    lines = apply_date_range(
+        OrderLine.objects.filter(order__company_id=company_id, order__branch_id=branch_id),
+        "order__created_at", date_range=date_range)
+    sold = lines.filter(order__status=OrderStatus.PAID).exclude(status=LineStatus.CANCELLED).aggregate(
+        revenue=Sum("total"), cogs=Sum("cogs"))
+    kitchen = lines.filter(Q(wasted=True)).aggregate(v=Sum("cogs"))["v"] or zero
+    spoiled = apply_date_range(
+        StockMovement.objects.filter(company_id=company_id, branch_id=branch_id,
+                                     movement_type=MovementType.WASTAGE, reversed_by__isnull=True),
+        "occurred_at", date_range=date_range,
+    ).aggregate(v=Sum(ExpressionWrapper(
+        -F("quantity") * F("unit_cost"), output_field=DecimalField(max_digits=20, decimal_places=6))))["v"] or zero
+
+    revenue, cogs, wastage = sold["revenue"] or zero, sold["cogs"] or zero, kitchen + spoiled
+    by_category = list(expenses.filter(voided_at__isnull=True).values("category")
+                       .annotate(total=Sum("amount")).order_by("-total"))
+    spent = sum((r["total"] for r in by_category), zero)
+    gross = revenue - cogs - wastage
+    return {"revenue": revenue, "cogs": cogs, "wastage": wastage, "gross_profit": gross,
+            "expenses": spent, "net_profit": gross - spent, "by_category": by_category}
+ -> list_expenses.py -> from django.db.models import Sum
+
+from lrb.accounting.models import CostCenter, Expense, RecurringExpense
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import apply_date_range
+from lrb.core.tenancy import require_company_id
+
+
+def _scope(company_id, branch_id):
+    return {"company_id": require_company_id(company_id), "branch_id": require_branch_id(branch_id)}
+
+
+def list_expenses(*, company_id, branch_id, date_range=None):
+    qs = Expense.objects.filter(**_scope(company_id, branch_id)).select_related("cost_center")
+    return apply_date_range(qs, "spent_on", date_range=date_range, kind="date")
+
+
+def list_recurring(*, company_id, branch_id):
+    return RecurringExpense.objects.filter(is_active=True, **_scope(company_id, branch_id)).select_related("cost_center")
+
+
+def list_cost_centers(*, company_id):
+    return CostCenter.objects.filter(company_id=require_company_id(company_id))
+
+
+def till_expenses(*, shift) -> dict:
+    """{method: money paid out of the till during this shift}."""
+    rows = (Expense.objects.filter(shift=shift, voided_at__isnull=True)
+            .values("method").annotate(total=Sum("amount")).order_by())
+    return {r["method"]: r["total"] for r in rows}
+-> services -> _common.py -> from lrb.accounting.models import CostCenter, ExpenseCategory
+from lrb.core.exceptions import AppValidationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.core.money.company import get_company_currency
+
+
+def clean_bill(*, company_id, category, description, amount, cost_center_id) -> dict:
+    """Locks the company currency, so call inside a transaction."""
+    currency = get_company_currency(company_id=company_id, lock=True).code
+    amount = validate_money_amount(amount=amount, currency=currency)
+    if amount <= 0:
+        raise AppValidationError(message="Enter an amount above zero.", field="amount")
+    description = (description or "").strip()
+    if not description or len(description) > 200:
+        raise AppValidationError(message="Describe it in 1 to 200 characters.", field="description")
+    if category not in ExpenseCategory.values:
+        raise AppValidationError(message="Choose a category.", field="category")
+    center = None
+    if cost_center_id:
+        center = CostCenter.objects.filter(pk=cost_center_id, company_id=company_id).first()
+        if center is None:
+            raise AppValidationError(message="Cost centre not found.", field="cost_center_id")
+    return {"category": category, "description": description, "amount": amount, "cost_center": center}
+->  convert_money.py ->  from django.db import transaction
+
+from lrb.accounting.models import Expense, RecurringExpense
+from lrb.core.money.amounts import quantize_money
+
+
+@transaction.atomic
+def convert_accounting_money(*, company, rate, to_currency) -> int:
+    count = 0
+    for model in (Expense, RecurringExpense):
+        for row in model.objects.select_for_update().filter(company=company):
+            converted = quantize_money(row.amount * rate, currency=to_currency)
+            if converted:
+                row.amount = converted
+                row.save(update_fields=["amount", "updated_at"])
+                count += 1
+    return count
+-> expenses.py  -> from django.db import transaction
+from django.utils import timezone
+
+from lrb.accounting.models import Expense
+from lrb.accounting.services._common import clean_bill
+from lrb.core.clock.core import local_today
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.sales.models import PaymentMethod, Shift
+from lrb.sales.services._common import require_open_shift
+
+
+@transaction.atomic
+def record_expense(*, company_id, branch_id, user, category, description, amount, method, request_id,
+                   from_till: bool = False, spent_on=None, cost_center_id=None) -> Expense:
+    data = clean_bill(company_id=company_id, category=category, description=description,
+                      amount=amount, cost_center_id=cost_center_id)
+    previous = Expense.objects.filter(company_id=company_id, request_id=request_id).first()
+    if previous:
+        return previous
+    if method not in PaymentMethod.values:
+        raise AppValidationError(message="Choose a payment method.", field="method")
+    today = local_today()
+    spent_on = today if from_till else spent_on or today
+    if spent_on > today:
+        raise AppValidationError(message="The date cannot be in the future.", field="spent_on")
+    shift = require_open_shift(company_id=company_id, branch_id=branch_id) if from_till else None
+    return Expense.objects.create(company_id=company_id, branch_id=branch_id, created_by=user, method=method,
+                                  spent_on=spent_on, shift=shift, request_id=request_id, **data)
+
+
+@transaction.atomic
+def void_expense(*, company_id, branch_id, user, expense_id, reason: str) -> Expense:
+    expense = Expense.objects.select_for_update().filter(
+        pk=expense_id, company_id=company_id, branch_id=branch_id).first()
+    if expense is None:
+        raise AppValidationError(message="Expense not found.", field="expense_id")
+    reason = (reason or "").strip()[:200]
+    if not reason:
+        raise AppValidationError(message="Say why.", field="reason")
+    if expense.voided_at:
+        raise BusinessRuleViolationError(message="Already voided.")
+    if expense.shift_id and Shift.objects.select_for_update().get(pk=expense.shift_id).closed_at:
+        raise BusinessRuleViolationError(message="Its shift is closed, so the till count is final.")
+    expense.voided_at, expense.voided_by, expense.void_reason = timezone.now(), user, reason
+    expense.save(update_fields=["voided_at", "voided_by", "void_reason", "updated_at"])
+    return expense
+-> setup.py -> import calendar
+
+from django.db import IntegrityError, transaction
+
+from lrb.accounting.models import CostCenter, RecurringExpense
+from lrb.accounting.services._common import clean_bill
+from lrb.accounting.services.expenses import record_expense
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+
+
+@transaction.atomic
+def create_cost_center(*, company_id, name: str) -> CostCenter:
+    name = (name or "").strip()
+    if not name or len(name) > 80:
+        raise AppValidationError(message="Name it in 1 to 80 characters.", field="name")
+    try:
+        with transaction.atomic():
+            return CostCenter.objects.create(company_id=company_id, name=name)
+    except IntegrityError:
+        raise BusinessRuleViolationError(message="That cost centre already exists.")
+
+
+@transaction.atomic
+def create_recurring(*, company_id, branch_id, category, description, amount, next_due,
+                     cost_center_id=None) -> RecurringExpense:
+    data = clean_bill(company_id=company_id, category=category, description=description,
+                      amount=amount, cost_center_id=cost_center_id)
+    return RecurringExpense.objects.create(company_id=company_id, branch_id=branch_id, next_due=next_due,
+                                           day_of_month=next_due.day, **data)
+
+
+def _lock(company_id, branch_id, recurring_id):
+    row = RecurringExpense.objects.select_for_update().filter(
+        pk=recurring_id, company_id=company_id, branch_id=branch_id, is_active=True).first()
+    if row is None:
+        raise AppValidationError(message="Recurring bill not found.", field="recurring_id")
+    return row
+
+
+@transaction.atomic
+def pay_recurring(*, company_id, branch_id, user, recurring_id, method, due_on, request_id):
+    row = _lock(company_id, branch_id, recurring_id)
+    if row.next_due != due_on:
+        raise BusinessRuleViolationError(message="This month was already recorded. Refresh the page.")
+    expense = record_expense(
+        company_id=company_id, branch_id=branch_id, user=user, category=row.category,
+        description=row.description, amount=row.amount, method=method, request_id=request_id,
+        cost_center_id=row.cost_center_id)
+    year, month = divmod(row.next_due.year * 12 + row.next_due.month, 12)
+    day = min(row.day_of_month, calendar.monthrange(year, month + 1)[1])
+    row.next_due = row.next_due.replace(year=year, month=month + 1, day=day)
+    row.save(update_fields=["next_due", "updated_at"])
+    return expense
+
+
+@transaction.atomic
+def stop_recurring(*, company_id, branch_id, recurring_id):
+    row = _lock(company_id, branch_id, recurring_id)
+    row.is_active = False
+    row.save(update_fields=["is_active", "updated_at"]) -> graphql - > types.py -> import datetime
+from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.type
+class CostCenterType:
+    id: strawberry.ID
+    name: str
+
+
+@strawberry.type
+class ExpenseType:
+    id: strawberry.ID
+    category: str
+    description: str
+    amount: Decimal
+    method: str
+    spent_on: datetime.date
+    cost_center: Optional[str]
+    from_till: bool
+    voided: bool
+
+
+@strawberry.type
+class ExpensePageType:
+    items: List[ExpenseType]
+    total_count: int
+
+
+@strawberry.type
+class RecurringType:
+    id: strawberry.ID
+    description: str
+    amount: Decimal
+    next_due: datetime.date
+
+
+@strawberry.type
+class CategoryTotalType:
+    category: str
+    total: Decimal
+
+
+@strawberry.type
+class ProfitLossType:
+    revenue: Decimal
+    cogs: Decimal
+    wastage: Decimal
+    gross_profit: Decimal
+    expenses: Decimal
+    net_profit: Decimal
+    by_category: List[CategoryTotalType]
+-> inputs.py ->  import datetime
+import uuid
+from decimal import Decimal
+from typing import Optional
+
+import strawberry
+
+
+@strawberry.input
+class ExpenseInput:
+    category: str
+    description: str
+    amount: Decimal
+    method: str
+    request_id: uuid.UUID
+    from_till: bool = False
+    spent_on: Optional[datetime.date] = None
+    cost_center_id: Optional[strawberry.ID] = None
+
+
+@strawberry.input
+class RecurringInput:
+    category: str
+    description: str
+    amount: Decimal
+    next_due: datetime.date
+    cost_center_id: Optional[strawberry.ID] = None
+
+
+@strawberry.input
+class PayRecurringInput:
+    recurring_id: strawberry.ID
+    method: str
+    due_on: datetime.date
+    request_id: uuid.UUID
+ -> payloads.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class AccountingPayload:
+    success: bool
+    errors: Optional[List[MutationError]] = None
+-> queries.py -> 

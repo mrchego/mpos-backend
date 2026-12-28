@@ -1,5 +1,7 @@
 import strawberry
 
+from lrb.accounting.graphql.mutations import AccountingMutation
+from lrb.accounting.graphql.queries import AccountingQuery
 from lrb.accounts.graphql.mutations import UserMutation
 from lrb.accounts.graphql.queries import UserQuery
 from lrb.authorization.graphql.mutations import RoleMutation
@@ -47,6 +49,7 @@ class Query(
     RecipeQuery,
     PurchasingQuery,
     SalesQuery,
+    AccountingQuery,
     ProductQuery,
     CustomerQuery,
     TimeQuery,
@@ -68,6 +71,7 @@ class Mutation(
     PurchasingMutation,
     RecipeMutation,
     SalesMutation,
+    AccountingMutation,
     ProductMutation,
     CustomerMutation,
     PosMutation,
