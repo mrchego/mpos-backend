@@ -22,6 +22,7 @@ from lrb.purchasing.graphql.mutations import PurchasingMutation
 from lrb.purchasing.graphql.queries import PurchasingQuery
 from lrb.recipes.graphql.mutations import RecipeMutation
 from lrb.recipes.graphql.queries import RecipeQuery
+from lrb.reports.graphql.queries import ReportQuery
 from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
 from lrb.customers.graphql.queries import CustomerQuery
@@ -52,6 +53,7 @@ class Query(
     AccountingQuery,
     ProductQuery,
     CustomerQuery,
+    ReportQuery,
     TimeQuery,
     MoneyQuery,
     PhoneQuery,

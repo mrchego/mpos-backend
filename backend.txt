@@ -4425,6 +4425,8 @@ TENANT_APPS = [
     "lrb.inventory.apps.InventoryConfig",
     "lrb.recipes.apps.RecipesConfig",
     "lrb.sales.apps.SalesConfig",
+    "lrb.accounting.apps.AccountingConfig",
+    "lrb.reports.apps.ReportsConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.customers.apps.CustomersConfig",
     "lrb.dashboard.apps.DashboardConfig",
@@ -6610,6 +6612,8 @@ from lrb.recipes.permissions import PERMISSION_REGISTRY as RECIPES_PERMISSIONS
 from lrb.purchasing.permissions import PERMISSION_REGISTRY as PURCHASING_PERMISSIONS
 from lrb.sales.permissions import PERMISSION_REGISTRY as SALES_PERMISSIONS
 from lrb.customers.permissions import PERMISSION_REGISTRY as CUSTOMERS_PERMISSIONS
+from lrb.accounting.permissions import PERMISSION_REGISTRY as ACCOUNTING_PERMISSIONS
+from lrb.reports.permissions import PERMISSION_REGISTRY as REPORTS_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
@@ -6618,6 +6622,8 @@ PERMISSION_REGISTRY = [
     *PURCHASING_PERMISSIONS,
     *SALES_PERMISSIONS,
     *CUSTOMERS_PERMISSIONS,
+    *ACCOUNTING_PERMISSIONS,
+    *REPORTS_PERMISSIONS,
 ]
 
 
@@ -12778,6 +12784,9 @@ from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
 from lrb.customers.graphql.queries import CustomerQuery
 from lrb.customers.graphql.mutations import CustomerMutation
+from lrb.accounting.graphql.queries import AccountingQuery
+from lrb.accounting.graphql.mutations import AccountingMutation
+from lrb.reports.graphql.mutations import ReportQuery
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -12803,6 +12812,8 @@ class Query(
     SalesQuery,
     ProductQuery,
     CustomerQuery,
+    AccountingQuery,
+    ReportQuery,
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
@@ -12824,6 +12835,7 @@ class Mutation(
     SalesMutation,
     ProductMutation,
     CustomerMutation,
+    AccountingMutation,
     PosMutation,
 ):
     pass
@@ -17748,7 +17760,7 @@ from lrb.core.money.amounts import validate_money_amount
 from lrb.sales.models import PaymentMethod, Shift, ShiftAmount
 from lrb.sales.selectors.sales import shift_takings
 from lrb.sales.services._common import lock_currency
-
+from lrb.accounting.selectors.list_expenses import till_expenses
 
 def _clean_amounts(rows: list[dict], *, currency: str) -> dict:
     cleaned = {}
@@ -17798,8 +17810,9 @@ def close_shift(
         raise AppValidationError(message="Count every payment method, even if it is zero.", field="amounts")
 
     takings = shift_takings(shift=shift)
+    spent = till_expenses(shift=shift)
     for row in shift.amounts.all():
-        row.expected = row.opening + takings.get(row.method, 0)
+        row.expected = row.opening + takings.get(row.method, 0) - spent.get(row.method, 0)
         row.counted = counts[row.method]
         row.save(update_fields=["expected", "counted", "updated_at"])
     shift.closed_at = timezone.now()
@@ -17807,6 +17820,7 @@ def close_shift(
     shift.note = (note or "").strip()[:500]
     shift.save(update_fields=["closed_at", "closed_by", "note", "updated_at"])
     return shift
+
 -> graphql -> types.py -> from datetime import datetime
 from decimal import Decimal
 from typing import List, Optional
@@ -19444,4 +19458,462 @@ from lrb.core.graphql.errors import MutationError
 class AccountingPayload:
     success: bool
     errors: Optional[List[MutationError]] = None
--> queries.py -> 
+-> queries.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.accounting.graphql import types
+from lrb.accounting.selectors.get_profit_loss import get_profit_loss
+from lrb.accounting.selectors.list_expenses import list_cost_centers, list_expenses, list_recurring
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.graphql.clock import DateRangeInput
+from lrb.core.pagination import paginate_queryset
+
+
+def _scope(info) -> dict:
+    user = get_current_user_or_raise(info)
+    return {"company_id": user.company_id, "branch_id": get_active_branch(info, user=user).pk}
+
+
+def _range(value):
+    return value.to_domain() if value else None
+
+
+@strawberry.type
+class AccountingQuery:
+    @strawberry.field
+    @require_permission("accounting.view_expense")
+    def expense_page(self, info: strawberry.Info, date_range: Optional[DateRangeInput] = None,
+                     limit: int = 20, offset: int = 0) -> types.ExpensePageType:
+        rows, total = paginate_queryset(
+            list_expenses(**_scope(info), date_range=_range(date_range)), limit=limit, offset=offset)
+        return types.ExpensePageType(total_count=total, items=[types.ExpenseType(
+            id=e.pk, category=e.category, description=e.description, amount=e.amount, method=e.method,
+            spent_on=e.spent_on, cost_center=e.cost_center.name if e.cost_center else None,
+            from_till=e.shift_id is not None, voided=e.voided_at is not None) for e in rows])
+
+    @strawberry.field
+    @require_permission("accounting.view_expense")
+    def cost_centers(self, info: strawberry.Info) -> List[types.CostCenterType]:
+        user = get_current_user_or_raise(info)
+        return [types.CostCenterType(id=c.pk, name=c.name) for c in list_cost_centers(company_id=user.company_id)]
+
+    @strawberry.field
+    @require_permission("accounting.manage_setup")
+    def recurring_expenses(self, info: strawberry.Info) -> List[types.RecurringType]:
+        return [types.RecurringType(id=r.pk, description=r.description, amount=r.amount, next_due=r.next_due)
+                for r in list_recurring(**_scope(info))]
+
+    @strawberry.field
+    @require_permission("accounting.view_profit_loss")
+    def profit_loss(self, info: strawberry.Info,
+                    date_range: Optional[DateRangeInput] = None) -> types.ProfitLossType:
+        data = get_profit_loss(**_scope(info), date_range=_range(date_range))
+        rows = [types.CategoryTotalType(**r) for r in data.pop("by_category")]
+        return types.ProfitLossType(by_category=rows, **data)
+-> mutations.py -> from dataclasses import asdict
+
+import strawberry
+
+from lrb.accounting.graphql import inputs
+from lrb.accounting.graphql.payloads import AccountingPayload
+from lrb.accounting.graphql.queries import _scope
+from lrb.accounting.services import expenses, setup
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+
+
+def _run(action) -> AccountingPayload:
+    try:
+        action()
+        return AccountingPayload(success=True)
+    except ApplicationError as e:
+        return AccountingPayload(success=False, errors=[format_application_error(e)])
+
+
+@strawberry.type
+class AccountingMutation:
+    @strawberry.mutation
+    @require_permission("accounting.add_expense")
+    def record_expense(self, info: strawberry.Info, input: inputs.ExpenseInput) -> AccountingPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: expenses.record_expense(**_scope(info), user=user, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("accounting.void_expense")
+    def void_expense(self, info: strawberry.Info, expense_id: strawberry.ID, reason: str) -> AccountingPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: expenses.void_expense(
+            **_scope(info), user=user, expense_id=expense_id, reason=reason))
+
+    @strawberry.mutation
+    @require_permission("accounting.manage_setup")
+    def create_cost_center(self, info: strawberry.Info, name: str) -> AccountingPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: setup.create_cost_center(company_id=user.company_id, name=name))
+
+    @strawberry.mutation
+    @require_permission("accounting.manage_setup")
+    def create_recurring_expense(self, info: strawberry.Info, input: inputs.RecurringInput) -> AccountingPayload:
+        return _run(lambda: setup.create_recurring(**_scope(info), **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("accounting.manage_setup")
+    def pay_recurring_expense(self, info: strawberry.Info, input: inputs.PayRecurringInput) -> AccountingPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: setup.pay_recurring(**_scope(info), user=user, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("accounting.manage_setup")
+    def stop_recurring_expense(self, info: strawberry.Info, recurring_id: strawberry.ID) -> AccountingPayload:
+        return _run(lambda: setup.stop_recurring(**_scope(info), recurring_id=recurring_id))
+
+
+--------------------------------------------------------------------------------------------
+
+REPORT APP
+
+--------------------------------------------------------------------------------------------
+permissions.py-> # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("reports.view_sales_report", "Can view sales reports", "reports"),
+    ("reports.view_margins", "Can see costs and profit inside sales reports", "reports"),
+    ("reports.view_stock_report", "Can view stock value, usage and loss reports", "reports"),
+]
+-> cache_policies.py -> from lrb.core.cache import CachePolicy, Consistency, register_policy
+
+# Keyed by branch AND date range, so there is no single key to invalidate on each sale.
+# A short TTL is the whole freshness guarantee: a report is at most 60 seconds behind.
+SALES_REPORT = register_policy(
+    CachePolicy(
+        name="reports.sales",
+        owner="reports",
+        consistency=Consistency.BOUNDED_STALE,
+        ttl=60,
+        description="Per-branch sales totals and breakdowns for one date range.",
+        loader="lrb.reports.selectors.get_sales_report.get_sales_report",
+    )
+)
+
+STOCK_REPORT = register_policy(
+    CachePolicy(
+        name="reports.stock",
+        owner="reports",
+        consistency=Consistency.BOUNDED_STALE,
+        ttl=60,
+        description="Per-branch stock value, usage and losses for one date range.",
+        loader="lrb.reports.selectors.get_stock_report.get_stock_report",
+    )
+)
+->apps.py ->  from django.apps import AppConfig
+
+
+class ReportsConfig(AppConfig):
+    """Read-only: no models, no migrations, no services (nothing is written)."""
+
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.reports"
+    label = "reports"
+-> selectors -> cached_reports.py ->from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.cache import cached_read
+from lrb.core.clock.ranges import DateRange
+from lrb.reports.cache_policies import SALES_REPORT, STOCK_REPORT
+from lrb.reports.selectors.require_period import require_period
+
+
+def _read(policy, *, company_id, branch_id, date_range: DateRange | None) -> dict:
+    params = {"branch_id": require_branch_id(branch_id), **require_period(date_range=date_range)}
+    return cached_read(policy=policy, company_id=company_id, params=params)
+
+
+def get_cached_sales_report(*, company_id: str, branch_id: str, date_range: DateRange | None) -> dict:
+    return _read(SALES_REPORT, company_id=company_id, branch_id=branch_id, date_range=date_range)
+
+
+def get_cached_stock_report(*, company_id: str, branch_id: str, date_range: DateRange | None) -> dict:
+    return _read(STOCK_REPORT, company_id=company_id, branch_id=branch_id, date_range=date_range)
+->get_sales_report.py-> """Cache loader: strings in, JSON-safe values out."""
+from decimal import Decimal
+
+from django.db.models import Count, Sum
+from django.db.models.functions import ExtractHour, TruncDate
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import apply_date_range
+from lrb.core.clock.zones import get_company_timezone
+from lrb.core.tenancy import require_company_id
+from lrb.reports.selectors.require_period import parse_period
+from lrb.sales.models import LineStatus, OrderLine, OrderStatus, Payment
+
+TOP_PRODUCTS = 50
+ZERO = Decimal(0)
+
+
+def _money(row: dict) -> dict:
+    revenue, cogs = row["revenue"] or ZERO, row["cogs"] or ZERO
+    return {"revenue": str(revenue), "cogs": str(cogs), "gross_profit": str(revenue - cogs)}
+
+
+def get_sales_report(*, company_id: str, branch_id: str, start: str, end: str) -> dict:
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    tz = get_company_timezone(company_id=company_id)
+    period = parse_period(start=start, end=end)
+
+    # Same definition of "a sale" as the profit and loss: paid orders, minus cancelled lines.
+    lines = apply_date_range(
+        OrderLine.objects.filter(
+            order__company_id=company_id,
+            order__branch_id=branch_id,
+            order__status=OrderStatus.PAID,
+        ).exclude(status=LineStatus.CANCELLED),
+        "order__created_at", date_range=period, tz=tz,
+    ).order_by()  # the default ordering would break the GROUP BY below
+
+    sums = {"revenue": Sum("total"), "cogs": Sum("cogs"), "quantity": Sum("quantity"),
+            "orders": Count("order", distinct=True)}
+
+    def grouped(*keys, **expressions):
+        return lines.values(*keys, **expressions).annotate(**sums)
+
+    def row(label, r) -> dict:
+        return {"label": label, "quantity": r["quantity"] or 0, "orders": r["orders"], **_money(r)}
+
+    totals = lines.aggregate(**sums)
+    by_day = grouped(day=TruncDate("order__created_at", tzinfo=tz)).order_by("day")
+    by_hour = grouped(hour=ExtractHour("order__created_at", tzinfo=tz)).order_by("hour")
+    by_product = grouped("product_id", "product__name").order_by("-revenue")[:TOP_PRODUCTS]
+    by_staff = grouped("order__served_by_id", "order__served_by__email").order_by("-revenue")
+    by_kind = grouped("order__kind").order_by("-revenue")
+
+    payments = apply_date_range(
+        Payment.objects.filter(company_id=company_id, branch_id=branch_id),
+        "created_at", date_range=period, tz=tz,
+    ).values("method").annotate(total=Sum("amount")).order_by("-total")
+
+    return {
+        "totals": row("Total", totals),
+        "by_day": [row(r["day"].isoformat(), r) for r in by_day],
+        "by_hour": [row(f"{r['hour']:02d}:00", r) for r in by_hour],
+        "by_product": [row(r["product__name"], r) for r in by_product],
+        "by_staff": [row(r["order__served_by__email"], r) for r in by_staff],
+        "by_kind": [row(r["order__kind"], r) for r in by_kind],
+        "payments": [{"method": r["method"], "total": str(r["total"])} for r in payments],
+    }
+->get_stock_report.py ->"""Cache loader. Everything comes from the ledger, so it agrees with the stock screens."""
+from decimal import Decimal
+
+from django.db.models import DecimalField, ExpressionWrapper, F, Sum
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import apply_date_range
+from lrb.core.clock.zones import get_company_timezone
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import MovementType, RawMaterial, StockItem, StockMovement
+from lrb.reports.selectors.require_period import parse_period
+
+TOP_USED = 20
+_OUTPUT = DecimalField(max_digits=24, decimal_places=6)
+
+
+def _value(quantity: str, cost: str) -> Sum:
+    return Sum(ExpressionWrapper(F(quantity) * F(cost), output_field=_OUTPUT))
+
+
+def get_stock_report(*, company_id: str, branch_id: str, start: str, end: str) -> dict:
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    tz = get_company_timezone(company_id=company_id)
+    scope = {"company_id": company_id, "branch_id": branch_id}
+
+    # A reversed movement and its reversal cancel out, so both are left out.
+    moves = apply_date_range(
+        StockMovement.objects.filter(reverses__isnull=True, reversed_by__isnull=True, **scope),
+        "occurred_at", date_range=parse_period(start=start, end=end), tz=tz,
+    ).order_by()
+
+    by_type = moves.values("movement_type").annotate(value=_value("quantity", "unit_cost"))
+    used = (
+        moves.filter(movement_type=MovementType.USAGE, stock_item__raw_material__isnull=False)
+        .values("stock_item__raw_material__name", "stock_item__unit")
+        .annotate(total=Sum("quantity"), value=_value("quantity", "unit_cost"))
+        .order_by("value")  # usage is negative, so ascending = biggest cost first
+    )[:TOP_USED]
+    low = RawMaterial.objects.filter(
+        is_active=True, reorder_level__gt=0,
+        stock_item__quantity_on_hand__lte=F("reorder_level"), **scope,
+    ).select_related("stock_item").order_by("name")
+    on_hand = StockItem.objects.filter(**scope).aggregate(
+        v=_value("quantity_on_hand", "average_cost"))["v"] or Decimal(0)
+
+    return {
+        "value_on_hand": str(on_hand),
+        "by_type": [
+            {"movement_type": r["movement_type"], "value": str(abs(r["value"]))} for r in by_type
+        ],
+        "top_used": [
+            {"name": r["stock_item__raw_material__name"], "unit": r["stock_item__unit"],
+             "quantity": str(-r["total"]), "value": str(-r["value"])}
+            for r in used
+        ],
+        "low_stock": [
+            {"name": m.name, "unit": m.stock_item.unit,
+             "on_hand": str(m.stock_item.quantity_on_hand), "reorder_level": str(m.reorder_level)}
+            for m in low
+        ],
+    }
+-> require_period.py -> from datetime import date
+
+from lrb.core.clock.ranges import DateRange
+from lrb.core.exceptions import AppValidationError
+
+MAX_DAYS = 366
+
+
+def require_period(*, date_range: DateRange | None) -> dict[str, str]:
+    """A report must be bounded, or one request could scan years of sales."""
+    if date_range is None or not date_range.start or not date_range.end:
+        raise AppValidationError(message="Choose a start and an end date.", field="date_range")
+    if (date_range.end - date_range.start).days >= MAX_DAYS:
+        raise AppValidationError(message="Choose a period of one year or less.", field="date_range")
+    return {"start": date_range.start.isoformat(), "end": date_range.end.isoformat()}
+
+
+def parse_period(*, start: str, end: str) -> DateRange:
+    return DateRange(date.fromisoformat(start), date.fromisoformat(end))
+->graphql -> types.py -> from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.type
+class SalesRowType:
+    label: str
+    quantity: int
+    orders: int
+    revenue: Decimal
+    cogs: Optional[Decimal]          # null without reports.view_margins
+    gross_profit: Optional[Decimal]  # null without reports.view_margins
+
+
+@strawberry.type
+class PaymentTotalType:
+    method: str
+    total: Decimal
+
+
+@strawberry.type
+class SalesReportType:
+    totals: SalesRowType
+    by_day: List[SalesRowType]
+    by_hour: List[SalesRowType]
+    by_product: List[SalesRowType]
+    by_staff: List[SalesRowType]
+    by_kind: List[SalesRowType]
+    payments: List[PaymentTotalType]
+
+
+@strawberry.type
+class MovementValueType:
+    movement_type: str
+    value: Decimal
+
+
+@strawberry.type
+class UsedMaterialType:
+    name: str
+    unit: str
+    quantity: Decimal
+    value: Decimal
+
+
+@strawberry.type
+class LowStockType:
+    name: str
+    unit: str
+    on_hand: Decimal
+    reorder_level: Decimal
+
+
+@strawberry.type
+class StockReportType:
+    value_on_hand: Decimal
+    by_type: List[MovementValueType]
+    top_used: List[UsedMaterialType]
+    low_stock: List[LowStockType]
+->  mappers.py -> from decimal import Decimal
+
+from lrb.reports.graphql import types
+
+
+def to_sales_row(row: dict, *, margins: bool) -> types.SalesRowType:
+    # Hidden on the server. Hiding a column in React would still send the numbers.
+    return types.SalesRowType(
+        label=row["label"], quantity=row["quantity"], orders=row["orders"],
+        revenue=Decimal(row["revenue"]),
+        cogs=Decimal(row["cogs"]) if margins else None,
+        gross_profit=Decimal(row["gross_profit"]) if margins else None,
+    )
+
+
+def to_sales_report(data: dict, *, margins: bool) -> types.SalesReportType:
+    groups = {
+        key: [to_sales_row(r, margins=margins) for r in data[key]]
+        for key in ("by_day", "by_hour", "by_product", "by_staff", "by_kind")
+    }
+    return types.SalesReportType(
+        totals=to_sales_row(data["totals"], margins=margins),
+        payments=[types.PaymentTotalType(method=p["method"], total=Decimal(p["total"]))
+                  for p in data["payments"]],
+        **groups,
+    )
+
+
+def to_stock_report(data: dict) -> types.StockReportType:
+    return types.StockReportType(
+        value_on_hand=Decimal(data["value_on_hand"]),
+        by_type=[types.MovementValueType(movement_type=r["movement_type"], value=Decimal(r["value"]))
+                 for r in data["by_type"]],
+        top_used=[types.UsedMaterialType(name=r["name"], unit=r["unit"],
+                  quantity=Decimal(r["quantity"]), value=Decimal(r["value"])) for r in data["top_used"]],
+        low_stock=[types.LowStockType(name=r["name"], unit=r["unit"], on_hand=Decimal(r["on_hand"]),
+                   reorder_level=Decimal(r["reorder_level"])) for r in data["low_stock"]],
+    )
+ ->queries.py ->import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.graphql.clock import DateRangeInput
+from lrb.reports.graphql import mappers, types
+from lrb.reports.selectors.cached_reports import get_cached_sales_report, get_cached_stock_report
+
+
+def _args(info, user, date_range: DateRangeInput) -> dict:
+    # Company and branch come from the session, never from the client.
+    return {"company_id": user.company_id,
+            "branch_id": get_active_branch(info, user=user).pk,
+            "date_range": date_range.to_domain()}
+
+
+@strawberry.type
+class ReportQuery:
+    @strawberry.field
+    @require_permission("reports.view_sales_report")
+    def sales_report(self, info: strawberry.Info, date_range: DateRangeInput) -> types.SalesReportType:
+        user = get_current_user_or_raise(info)
+        margins = user_has_permission(user=user, codename="reports.view_margins")
+        data = get_cached_sales_report(**_args(info, user, date_range))
+        return mappers.to_sales_report(data, margins=margins)
+
+    @strawberry.field
+    @require_permission("reports.view_stock_report")
+    def stock_report(self, info: strawberry.Info, date_range: DateRangeInput) -> types.StockReportType:
+        user = get_current_user_or_raise(info)
+        return mappers.to_stock_report(get_cached_stock_report(**_args(info, user, date_range)))
