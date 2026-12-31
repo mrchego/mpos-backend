@@ -4424,6 +4424,7 @@ TENANT_APPS = [
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
+    "lrb.transfers.apps.TransfersConfig",
     "lrb.recipes.apps.RecipesConfig",
     "lrb.purchasing.apps.PurchasingConfig",
     "lrb.sales.apps.SalesConfig",
@@ -6631,6 +6632,7 @@ from lrb.accounting.permissions import PERMISSION_REGISTRY as ACCOUNTING_PERMISS
 from lrb.reports.permissions import PERMISSION_REGISTRY as REPORTS_PERMISSIONS
 from lrb.communication.permissions import PERMISSION_REGISTRY as COMMUNICATION_PERMISSIONS
 from lrb.notifications.permissions import PERMISSION_REGISTRY as  NOTIFICATIONS_PERMISSIONS
+from lrb.transfers.permissions  import PERMISSION_REGISTRY as TRANSFERS_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
@@ -6643,6 +6645,7 @@ PERMISSION_REGISTRY = [
     *REPORTS_PERMISSIONS,
     *COMMUNICATION_PERMISSIONS,
     *NOTIFICATIONS_PERMISSIONS,
+    *TRANSFERS_PERMISSIONS
 ]
 
 
@@ -15747,6 +15750,10 @@ def reverse_stock_movement(
     ).first()
     if original is None:
         raise AppValidationError(message="Stock movement not found.", field="movement_id")
+    if original.reference_type == "stock_transfer":
+           raise BusinessRuleViolationError(
+               message="Reverse a transfer by sending the stock back."
+           )
     if original.movement_type == MovementType.REVERSAL:
         raise BusinessRuleViolationError(message="A reversal cannot itself be reversed.")
 
@@ -20746,3 +20753,334 @@ class NotificationMutation:
         except ApplicationError as e:
             return NotificationPayload(success=False, errors=[format_application_error(e)])
         return NotificationPayload(success=True)
+
+
+
+--------------------------------------------------------------------------------------------
+
+TRANSFER APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import QuantityField, UnitCostField
+
+
+class StockTransfer(BaseModel):
+    company = models.ForeignKey(
+        "company.Company", on_delete=models.CASCADE, related_name="stock_transfers"
+    )
+    from_branch = models.ForeignKey(
+        "branches.Branch", on_delete=models.PROTECT, related_name="transfers_out"
+    )
+    to_branch = models.ForeignKey(
+        "branches.Branch", on_delete=models.PROTECT, related_name="transfers_in"
+    )
+    note = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class StockTransferLine(BaseModel):
+    transfer = models.ForeignKey(StockTransfer, on_delete=models.CASCADE, related_name="lines")
+    source_material = models.ForeignKey(
+        "inventory.RawMaterial", on_delete=models.PROTECT, related_name="+"
+    )
+    destination_material = models.ForeignKey(
+        "inventory.RawMaterial", on_delete=models.PROTECT, related_name="+"
+    )
+    quantity = QuantityField()
+    unit_cost = UnitCostField()  # frozen at the moment of transfer
+-> permissions.py -> # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("transfers.view_transfer", "Can view stock transfers", "inventory"),
+    ("transfers.add_transfer", "Can send stock to another branch", "inventory"),
+]
+ -> apps.py -> # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("transfers.view_transfer", "Can view stock transfers", "inventory"),
+    ("transfers.add_transfer", "Can send stock to another branch", "inventory"),
+]
+-> selectors -> list_stock_transfers.py -> from django.db.models import Q
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.transfers.models import StockTransfer
+
+
+def list_stock_transfers(*, company_id: str, branch_id: str, limit=None, offset: int = 0):
+    company_id = require_company_id(company_id)
+    branch_id = require_branch_id(branch_id)
+    qs = (
+        StockTransfer.objects.filter(company_id=company_id)
+        .filter(Q(from_branch_id=branch_id) | Q(to_branch_id=branch_id))
+        .select_related("from_branch", "to_branch")
+        .prefetch_related("lines__source_material__stock_item")
+    )
+    return paginate_queryset(qs.order_by("-created_at"), limit=limit, offset=offset)
+-> list_transfer_destinations.py -> from lrb.branches.models import Branch
+from lrb.core.tenancy import require_company_id
+
+
+def list_transfer_destinations(*, company_id: str, from_branch_id: str):
+    company_id = require_company_id(company_id)
+    return (
+        Branch.objects.filter(company_id=company_id, is_active=True)
+        .exclude(pk=from_branch_id)
+        .order_by("name")
+    )
+-> services -> convert_transfer_costs.py -> from django.db.models import DecimalField, F, Value
+from django.db.models.functions import Now, Round
+
+from lrb.core.quantity import UNIT_COST_PLACES
+from lrb.transfers.models import StockTransferLine
+
+
+def convert_transfer_costs(*, company, rate, to_currency) -> int:
+    factor = Value(rate, output_field=DecimalField(max_digits=30, decimal_places=12))
+    return StockTransferLine.objects.filter(transfer__company=company).update(
+        unit_cost=Round(F("unit_cost") * factor, UNIT_COST_PLACES), updated_at=Now()
+    )
+-> create_stock_transfer.py -> from django.db import transaction
+
+from lrb.branches.models import Branch
+from lrb.core.exceptions import AppValidationError
+from lrb.core.quantity import validate_quantity
+from lrb.inventory.models import MovementType, RawMaterial, StockItem
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+from lrb.transfers.models import StockTransfer, StockTransferLine
+
+
+@transaction.atomic
+def create_stock_transfer(*, company, from_branch, to_branch_id, lines, note="", user=None):
+    """Move raw materials between two branches. Every line succeeds or none does.
+
+    `lines` is a list of (raw_material_id, quantity).
+    """
+    to_branch = Branch.objects.filter(pk=to_branch_id, company=company, is_active=True).first()
+    if to_branch is None or to_branch.pk == from_branch.pk:
+        raise AppValidationError(message="Choose another active branch.", field="to_branch_id")
+    if not lines:
+        raise AppValidationError(message="Add at least one item.", field="lines")
+    ids = [str(material_id) for material_id, _ in lines]
+    if len(ids) != len(set(ids)):
+        raise AppValidationError(message="Each item can appear only once.", field="lines")
+
+    pairs = []
+    for material_id, quantity in lines:
+        source = RawMaterial.objects.filter(
+            pk=material_id, company=company, branch=from_branch, is_active=True
+        ).first()
+        if source is None:
+            raise AppValidationError(message="Raw material not found.", field="lines")
+        target = (
+            RawMaterial.objects.select_related("stock_item")
+            .filter(company=company, branch=to_branch, name__iexact=source.name, is_active=True)
+            .first()
+        )
+        if target is None:
+            raise AppValidationError(
+                message=f"Create '{source.name}' in {to_branch.name} first.", field="lines"
+            )
+        if target.stock_item.unit != source.unit:
+            raise AppValidationError(
+                message=f"'{source.name}' uses a different unit in {to_branch.name}.",
+                field="lines",
+            )
+        pairs.append((source, target, validate_quantity(value=quantity, field="quantity")))
+
+    # Lock every row in one fixed order, so two opposite transfers cannot deadlock.
+    item_ids = [m.stock_item_id for source, target, _ in pairs for m in (source, target)]
+    list(StockItem.objects.select_for_update().filter(pk__in=item_ids).order_by("pk"))
+
+    transfer = StockTransfer.objects.create(
+        company=company,
+        from_branch=from_branch,
+        to_branch=to_branch,
+        note=(note or "").strip(),
+        created_by=user,
+    )
+    common = {
+        "company_id": str(company.pk),
+        "reference_type": "stock_transfer",
+        "reference_id": transfer.pk,
+        "note": transfer.note,
+        "user": user,
+    }
+    for source, target, quantity in pairs:
+        out = post_stock_movement(
+            branch_id=str(from_branch.pk),
+            stock_item_id=str(source.stock_item_id),
+            movement_type=MovementType.TRANSFER_OUT,
+            quantity=quantity,
+            **common,
+        )
+        post_stock_movement(
+            branch_id=str(to_branch.pk),
+            stock_item_id=str(target.stock_item_id),
+            movement_type=MovementType.TRANSFER_IN,
+            quantity=quantity,
+            unit_cost=out.unit_cost,
+            **common,
+        )
+        StockTransferLine.objects.create(
+            transfer=transfer,
+            source_material=source,
+            destination_material=target,
+            quantity=quantity,
+            unit_cost=out.unit_cost,
+        )
+    return transfer
+-> graphql -> types.py ->  from datetime import datetime
+from decimal import Decimal
+from typing import List
+
+import strawberry
+
+
+@strawberry.type
+class TransferDestinationType:
+    id: strawberry.ID
+    name: str
+
+
+@strawberry.type
+class StockTransferLineType:
+    name: str
+    unit: str
+    quantity: Decimal
+
+
+@strawberry.type
+class StockTransferType:
+    id: strawberry.ID
+    from_branch: str
+    to_branch: str
+    note: str
+    created_at: datetime
+    lines: List[StockTransferLineType]
+
+    @classmethod
+    def from_model(cls, t):
+        return cls(
+            id=t.pk,
+            from_branch=t.from_branch.name,
+            to_branch=t.to_branch.name,
+            note=t.note,
+            created_at=t.created_at,
+            lines=[
+                StockTransferLineType(
+                    name=line.source_material.name,
+                    unit=line.source_material.unit,
+                    quantity=line.quantity,
+                )
+                for line in t.lines.all()
+            ],
+        )
+-> inputs.py -> from decimal import Decimal
+from typing import List
+
+import strawberry
+
+
+@strawberry.input
+class TransferLineInput:
+    raw_material_id: strawberry.ID
+    quantity: Decimal
+
+
+@strawberry.input
+class CreateStockTransferInput:
+    to_branch_id: strawberry.ID
+    lines: List[TransferLineInput]
+    note: str = ""
+-> payloads.py-> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class StockTransferMutationPayload:
+    success: bool
+    errors: Optional[List[MutationError]] = None
+ -> queries.py-> from typing import List
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.transfers.graphql.types import StockTransferType, TransferDestinationType
+from lrb.transfers.selectors.list_stock_transfers import list_stock_transfers
+from lrb.transfers.selectors.list_transfer_destinations import list_transfer_destinations
+
+
+@strawberry.type
+class TransferQuery:
+    @strawberry.field
+    @require_permission("transfers.view_transfer")
+    def stock_transfers(
+        self, info: strawberry.Info, limit: int = 20, offset: int = 0
+    ) -> List[StockTransferType]:
+        user = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=user)
+        rows = list_stock_transfers(
+            company_id=str(user.company_id),
+            branch_id=str(branch.pk),
+            limit=min(max(limit, 1), 100),
+            offset=max(offset, 0),
+        )
+        return [StockTransferType.from_model(t) for t in rows]
+
+    @strawberry.field
+    @require_permission("transfers.add_transfer")
+    def transfer_destinations(self, info: strawberry.Info) -> List[TransferDestinationType]:
+        user = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=user)
+        rows = list_transfer_destinations(
+            company_id=str(user.company_id), from_branch_id=str(branch.pk)
+        )
+        return [TransferDestinationType(id=b.pk, name=b.name) for b in rows]
+-> mutations.py -> import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.transfers.graphql.inputs import CreateStockTransferInput
+from lrb.transfers.graphql.payloads import StockTransferMutationPayload
+from lrb.transfers.services.create_stock_transfer import create_stock_transfer
+
+
+@strawberry.type
+class TransferMutation:
+    @strawberry.mutation
+    @require_permission("transfers.add_transfer")
+    def create_stock_transfer(
+        self, info: strawberry.Info, input: CreateStockTransferInput
+    ) -> StockTransferMutationPayload:
+        user = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=user)
+        try:
+            create_stock_transfer(
+                company=user.company,
+                from_branch=branch,
+                to_branch_id=input.to_branch_id,
+                lines=[(line.raw_material_id, line.quantity) for line in input.lines],
+                note=input.note,
+                user=user,
+            )
+            return StockTransferMutationPayload(success=True)
+        except ApplicationError as e:
+            return StockTransferMutationPayload(success=False, errors=[format_application_error(e)])
+->

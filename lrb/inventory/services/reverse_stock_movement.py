@@ -25,6 +25,10 @@ def reverse_stock_movement(
     ).first()
     if original is None:
         raise AppValidationError(message="Stock movement not found.", field="movement_id")
+    if original.reference_type == "stock_transfer":
+           raise BusinessRuleViolationError(
+               message="Reverse a transfer by sending the stock back."
+           )
     if original.movement_type == MovementType.REVERSAL:
         raise BusinessRuleViolationError(message="A reversal cannot itself be reversed.")
 

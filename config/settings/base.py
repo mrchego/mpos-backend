@@ -99,6 +99,7 @@ TENANT_APPS = [
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
+    "lrb.transfers.apps.TransfersConfig",
     "lrb.recipes.apps.RecipesConfig",
     "lrb.purchasing.apps.PurchasingConfig",
     "lrb.sales.apps.SalesConfig",

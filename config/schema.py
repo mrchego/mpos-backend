@@ -38,6 +38,8 @@ from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
 from lrb.pos.graphql.queries import PosQuery
 from lrb.pos.graphql.mutations import PosMutation
+from lrb.transfers.graphql.mutations import TransferMutation
+from lrb.transfers.graphql.queries import TransferQuery
 
 
 
@@ -51,6 +53,7 @@ class Query(
     StaffQuery,
     BranchQuery,
     InventoryQuery,
+    TransferQuery,
     RecipeQuery,
     PurchasingQuery,
     SalesQuery,
@@ -77,6 +80,7 @@ class Mutation(
     StaffMutation,
     BranchMutation,
     InventoryMutation,
+    TransferMutation,
     PurchasingMutation,
     RecipeMutation,
     SalesMutation,
