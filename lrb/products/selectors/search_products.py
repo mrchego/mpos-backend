@@ -12,7 +12,7 @@ def search_products(
 ):
     company_id = require_company_id(company_id)
     branch_id = require_branch_id(branch_id)
-    qs = Product.objects.filter(company_id=company_id, branch_id=branch_id)
+    qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if query:
         qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query))
     if is_active is not None:

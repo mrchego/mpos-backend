@@ -1,4 +1,5 @@
 volumes:
+  lrb_local_venv: {}
   lrb_local_postgres_data: {}
   lrb_local_postgres_data_backups: {}
   lrb_local_redis_data: {}
@@ -15,7 +16,7 @@ services:
       - redis
       - mailpit
     volumes:
-      - /app/.venv
+      - lrb_local_venv:/app/.venv
       - .:/app:z
     env_file:
       - ./.envs/.local/.django

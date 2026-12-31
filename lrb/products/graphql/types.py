@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 import strawberry
 import strawberry_django
@@ -16,10 +16,24 @@ class ProductType:
     created_at: auto
     updated_at: auto
 
+    @strawberry_django.field
+    def category_id(self) -> Optional[strawberry.ID]:
+        return self.category_id
+
+    @strawberry_django.field
+    def category_name(self) -> Optional[str]:
+        return self.category.name if self.category_id else None
+
 @strawberry.type
 class ProductConnection:
     items: List[ProductType]
     total_count: int
+
+@strawberry.type
+class ProductCategoryType:
+    id: strawberry.ID
+    name: str
+    product_count: int = 0
 
 
 

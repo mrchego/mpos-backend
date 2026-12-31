@@ -106,12 +106,18 @@ TENANT_APPS = [
     "lrb.customers.apps.CustomersConfig",
     "lrb.reports.apps.ReportsConfig",
     "lrb.products.apps.ProductsConfig",
+    "lrb.communication.apps.CommunicationConfig",
+    "lrb.notifications.apps.NotificationsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
 INSTALLED_APPS = list(SHARED_APPS) + [a for a in TENANT_APPS if a not in SHARED_APPS]
+
+AT_USERNAME = env("AT_USERNAME", default="sandbox")
+AT_API_KEY = env("AT_API_KEY", default="")
+AT_SENDER_ID = env("AT_SENDER_ID", default="")
 
 # TENANCY
 # ------------------------------------------------------------------------------
@@ -295,7 +301,12 @@ CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 CELERY_WORKER_SEND_TASK_EVENTS = True
 CELERY_TASK_SEND_SENT_EVENT = True
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
-
+CELERY_BEAT_SCHEDULE = {
+    "notifications-sync": {
+        "task": "lrb.notifications.sync_all",
+        "schedule": 300.0,  # seconds, so every 5 minutes
+    },
+}
 
 # RATE LIMITING
 # ------------------------------------------------------------------------------

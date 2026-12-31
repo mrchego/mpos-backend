@@ -21,7 +21,7 @@ def list_products(
 ):
     company_id = require_company_id(company_id)
     branch_id = require_branch_id(branch_id)
-    qs = Product.objects.filter(company_id=company_id, branch_id=branch_id)
+    qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if is_active is not None:
         qs = qs.filter(is_active=is_active)
 

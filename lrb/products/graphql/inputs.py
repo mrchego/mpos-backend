@@ -39,3 +39,21 @@ class DeactivateProductInput:
 @strawberry.input
 class  BulkProductIdsInput:
     product_ids: List[strawberry.ID]
+
+@strawberry.input
+class CreateProductCategoryInput:
+    name: str
+
+@strawberry.input
+class UpdateProductCategoryInput:
+    category_id: strawberry.ID
+    name: str
+
+@strawberry.input
+class ProductCategoryIdInput:
+    category_id: strawberry.ID
+
+@strawberry.input
+class AssignProductCategoryInput:
+    product_ids: List[strawberry.ID]
+    category_id: Optional[strawberry.ID] = None

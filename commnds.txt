@@ -37,6 +37,31 @@ docker compose -f docker-compose.local.yml run --rm django python manage.py migr
 docker compose -f docker-compose.local.yml run --rm django python manage.py startapp appname srcfolder/appname 
 
 
+
+docker compose -f docker-compose.local.yml up -d django
+
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py makemigrations
+
+# applies both shared and tenant migrations
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py migrate_schemas
+
+# or only one of them
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py migrate_schemas --shared
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py migrate_schemas --tenant
+
+# new app: create the folder first
+mkdir lrb/appname
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py startapp appname lrb/appname
+
+# sync all perissions
+docker compose -f docker-compose.local.yml exec django /entrypoint python manage.py sync_permissions_all
+
+# when you add a new dependancy
+docker compose -f docker-compose.local.yml down
+docker volume rm mpos-backend_lrb_local_venv
+docker compose -f docker-compose.local.yml up -d --build
+
+
 ------------------DELETE DOCKER CONTAINERS DUE TO SPACE ----------------
 # Stop all running containers
 docker compose -f docker-compose.local.yml down

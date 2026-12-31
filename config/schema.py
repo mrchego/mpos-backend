@@ -8,6 +8,8 @@ from lrb.authorization.graphql.mutations import RoleMutation
 from lrb.authorization.graphql.queries import RoleQuery
 from lrb.branches.graphql.mutations import BranchMutation
 from lrb.branches.graphql.queries import BranchQuery
+from lrb.communication.graphql.mutations import CommunicationMutation
+from lrb.communication.graphql.queries import CommunicationQuery
 from lrb.company.graphql.mutations import CompanyMutation
 from lrb.company.graphql.queries import CompanyQuery
 from lrb.core.graphql.money import MoneyQuery
@@ -16,8 +18,10 @@ from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
 from lrb.inventory.graphql.mutations import InventoryMutation
 from lrb.inventory.graphql.queries import InventoryQuery
-from lrb.products.graphql.mutations import ProductMutation
-from lrb.products.graphql.queries import ProductQuery
+from lrb.notifications.graphql.mutations import NotificationMutation
+from lrb.notifications.graphql.query import NotificationQuery
+from lrb.products.graphql.mutations import ProductCategoryMutation, ProductMutation
+from lrb.products.graphql.queries import ProductCategoryQuery, ProductQuery
 from lrb.purchasing.graphql.mutations import PurchasingMutation
 from lrb.purchasing.graphql.queries import PurchasingQuery
 from lrb.recipes.graphql.mutations import RecipeMutation
@@ -52,8 +56,11 @@ class Query(
     SalesQuery,
     AccountingQuery,
     ProductQuery,
+    ProductCategoryQuery,
     CustomerQuery,
     ReportQuery,
+    CommunicationQuery,
+    NotificationQuery,
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
@@ -74,7 +81,10 @@ class Mutation(
     RecipeMutation,
     SalesMutation,
     AccountingMutation,
+    CommunicationMutation,
     ProductMutation,
+    ProductCategoryMutation,
+    NotificationMutation,
     CustomerMutation,
     PosMutation,
 ):

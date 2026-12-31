@@ -2,7 +2,7 @@ from django.db import models
 
 from lrb.core.models.base import BaseModel
 from lrb.core.models.fields import MoneyField
-
+from django.db.models.functions import Lower
 
 class Product(BaseModel):
     company = models.ForeignKey(
@@ -12,6 +12,10 @@ class Product(BaseModel):
     # branch can never take its products with it; branches are deactivated, not deleted.
     branch = models.ForeignKey(
         "branches.Branch", on_delete=models.PROTECT, related_name="products"
+    )
+    category = models.ForeignKey(
+        "products.ProductCategory", on_delete=models.PROTECT,
+        null=True, blank=True, related_name="products",
     )
     name = models.CharField(max_length=255)
     sku = models.CharField(max_length=100)
@@ -31,3 +35,17 @@ class Product(BaseModel):
 
     def __str__(self):
         return f"{self.name} ({self.sku})"
+
+class ProductCategory(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="product_categories")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="product_categories")
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(Lower("name"), "branch", name="unique_product_category_per_branch")
+        ]
+
+    def __str__(self):
+        return self.name

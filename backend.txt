@@ -1539,6 +1539,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
     "posLogin": OperationRule("pos_pin", 1, ("input", "handle")),
     "verifyActingPin": OperationRule("pos_pin", 1, ("input", "handle")),
     "changePosPin": OperationRule("password_change", 1),
+    "sendSms": OperationRule("invite", 1),
     **{
         name: OperationRule("heavy", 1)
         for name in (
@@ -4424,17 +4425,24 @@ TENANT_APPS = [
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
     "lrb.recipes.apps.RecipesConfig",
+    "lrb.purchasing.apps.PurchasingConfig",
     "lrb.sales.apps.SalesConfig",
     "lrb.accounting.apps.AccountingConfig",
+    "lrb.customers.apps.CustomersConfig",
     "lrb.reports.apps.ReportsConfig",
     "lrb.products.apps.ProductsConfig",
-    "lrb.customers.apps.CustomersConfig",
+    "lrb.communication.apps.CommunicationConfig",
+    "lrb.notifications.apps.NotificationsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps
 INSTALLED_APPS = list(SHARED_APPS) + [a for a in TENANT_APPS if a not in SHARED_APPS]
+
+AT_USERNAME = env("AT_USERNAME", default="sandbox")
+AT_API_KEY = env("AT_API_KEY", default="")
+AT_SENDER_ID = env("AT_SENDER_ID", default="")
 
 # TENANCY
 # ------------------------------------------------------------------------------
@@ -4618,7 +4626,12 @@ CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 CELERY_WORKER_SEND_TASK_EVENTS = True
 CELERY_TASK_SEND_SENT_EVENT = True
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
-
+CELERY_BEAT_SCHEDULE = {
+    "notifications-sync": {
+        "task": "lrb.notifications.sync_all",
+        "schedule": 300.0,  # seconds, so every 5 minutes
+    },
+}
 
 # RATE LIMITING
 # ------------------------------------------------------------------------------
@@ -4654,6 +4667,8 @@ CSRF_TRUSTED_ORIGINS = [
 # Your stuff...
 # ------------------------------------------------------------------------------
 FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:3000")  # platform site
+
+
 
 -> local.py ->from .base import *  # noqa: F403
 from .base import INSTALLED_APPS
@@ -6614,6 +6629,8 @@ from lrb.sales.permissions import PERMISSION_REGISTRY as SALES_PERMISSIONS
 from lrb.customers.permissions import PERMISSION_REGISTRY as CUSTOMERS_PERMISSIONS
 from lrb.accounting.permissions import PERMISSION_REGISTRY as ACCOUNTING_PERMISSIONS
 from lrb.reports.permissions import PERMISSION_REGISTRY as REPORTS_PERMISSIONS
+from lrb.communication.permissions import PERMISSION_REGISTRY as COMMUNICATION_PERMISSIONS
+from lrb.notifications.permissions import PERMISSION_REGISTRY as  NOTIFICATIONS_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
@@ -6624,7 +6641,10 @@ PERMISSION_REGISTRY = [
     *CUSTOMERS_PERMISSIONS,
     *ACCOUNTING_PERMISSIONS,
     *REPORTS_PERMISSIONS,
+    *COMMUNICATION_PERMISSIONS,
+    *NOTIFICATIONS_PERMISSIONS,
 ]
+
 
 
 ->  decorators.py -> from functools import wraps
@@ -11692,7 +11712,7 @@ permissions.py -> PERMISSION_REGISTRY = [
 
 from lrb.core.models.base import BaseModel
 from lrb.core.models.fields import MoneyField
-
+from django.db.models.functions import Lower
 
 class Product(BaseModel):
     company = models.ForeignKey(
@@ -11702,6 +11722,10 @@ class Product(BaseModel):
     # branch can never take its products with it; branches are deactivated, not deleted.
     branch = models.ForeignKey(
         "branches.Branch", on_delete=models.PROTECT, related_name="products"
+    )
+    category = models.ForeignKey(
+        "products.ProductCategory", on_delete=models.PROTECT,
+        null=True, blank=True, related_name="products",
     )
     name = models.CharField(max_length=255)
     sku = models.CharField(max_length=100)
@@ -11721,6 +11745,20 @@ class Product(BaseModel):
 
     def __str__(self):
         return f"{self.name} ({self.sku})"
+
+class ProductCategory(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="product_categories")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="product_categories")
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(Lower("name"), "branch", name="unique_product_category_per_branch")
+        ]
+
+    def __str__(self):
+        return self.name
 
 -> apps.py -> from django.apps import AppConfig
 from django.utils.translation import gettext_lazy as _
@@ -11751,7 +11789,41 @@ class ProductAdmin(BaseModelAdmin):
     list_display = ["name", "sku", "price", "branch", "company", "is_active", "created_at"]
     list_filter = ["is_active", "company", "branch"]
     search_fields = ["name", "sku"]
- -> selectors -> get_product_by_sku.py ->from typing import Optional
+ -> selectors ->get_category.py -> from typing import Optional
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.products.models import ProductCategory
+
+
+def get_category(
+    *, category_id: str, company_id: str, branch_id: str, for_update: bool = False
+) -> Optional[ProductCategory]:
+    qs = ProductCategory.objects.filter(
+        pk=category_id,
+        company_id=require_company_id(company_id),
+        branch_id=require_branch_id(branch_id),
+    )
+    if for_update:
+        qs = qs.select_for_update()
+    return qs.first()
+ -> list_categories.py -> from django.db.models import Count
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.products.models import ProductCategory
+
+
+def list_categories(*, company_id: str, branch_id: str):
+    return (
+        ProductCategory.objects.filter(
+            company_id=require_company_id(company_id),
+            branch_id=require_branch_id(branch_id),
+        )
+        .annotate(product_count=Count("products"))
+        .order_by("name")
+    )
+  ->get_product_by_sku.py ->from typing import Optional
 
 from lrb.branches.selectors.require_branch import require_branch_id
 from lrb.core.tenancy import require_company_id
@@ -11817,7 +11889,7 @@ def list_products(
 ):
     company_id = require_company_id(company_id)
     branch_id = require_branch_id(branch_id)
-    qs = Product.objects.filter(company_id=company_id, branch_id=branch_id)
+    qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if is_active is not None:
         qs = qs.filter(is_active=is_active)
 
@@ -11832,8 +11904,7 @@ def list_products(
 
     return paginate_queryset(qs.order_by("name"), limit=limit, offset=offset)
 
-
--> search_products.py -> from typing import Optional
+-> search_products.py ->from typing import Optional
 
 from django.db.models import Q
 
@@ -11847,13 +11918,105 @@ def search_products(
 ):
     company_id = require_company_id(company_id)
     branch_id = require_branch_id(branch_id)
-    qs = Product.objects.filter(company_id=company_id, branch_id=branch_id)
+    qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if query:
         qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query))
     if is_active is not None:
         qs = qs.filter(is_active=is_active)
     return qs.order_by("name")
- -> services -> activate_product.py ->from django.db import transaction
+ -> services ->assign_category.py -> from typing import Iterable, Optional
+
+from django.db import transaction
+from django.db.models.functions import Now
+
+from lrb.core.exceptions import AppValidationError
+from lrb.products.selectors.get_category import get_category
+from lrb.products.selectors.get_products_by_ids import get_products_by_ids
+
+
+@transaction.atomic
+def assign_category(
+    *, product_ids: Iterable[str], category_id: Optional[str], company_id: str, branch_id: str
+) -> int:
+    """All or nothing. category_id=None removes the category."""
+    ids = {str(pid) for pid in product_ids}
+    if not ids or len(ids) > 200:
+        raise AppValidationError(message="Choose 1 to 200 products.", field="product_ids")
+    category = None
+    if category_id:
+        category = get_category(
+            category_id=category_id, company_id=company_id, branch_id=branch_id, for_update=True
+        )
+        if category is None:
+            raise AppValidationError(message="Category not found.", field="category")
+    products = get_products_by_ids(product_ids=ids, company_id=company_id, branch_id=branch_id)
+    locked = list(products.select_for_update().order_by("pk").values_list("pk", flat=True))
+    if len(locked) != len(ids):
+        raise AppValidationError(message="A product is not in this branch.", field="product_ids")
+    return products.update(category=category, updated_at=Now())
+-> category_name.py -> from lrb.core.exceptions import AppValidationError
+
+
+def clean_category_name(*, name: str) -> str:
+    name = " ".join((name or "").split())
+    if not 2 <= len(name) <= 80:
+        raise AppValidationError(message="Use 2 to 80 characters.", field="name")
+    return name
+ -> create_category.py -> from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.products.models import ProductCategory
+from lrb.products.services.category_name import clean_category_name
+
+
+@transaction.atomic
+def create_category(*, company, branch, name: str) -> ProductCategory:
+    if str(branch.company_id) != str(company.pk) or not branch.is_active:
+        raise AppValidationError(message="Choose an active branch of this company.", field="branch")
+    name = clean_category_name(name=name)
+    try:
+        return ProductCategory.objects.create(company=company, branch=branch, name=name)
+    except IntegrityError:
+        raise AppValidationError(message="That category already exists.", field="name")
+ -> delete_category.py -> from django.db import transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.products.selectors.get_category import get_category
+
+
+@transaction.atomic
+def delete_category(*, category_id: str, company_id: str, branch_id: str) -> None:
+    category = get_category(
+        category_id=category_id, company_id=company_id, branch_id=branch_id, for_update=True
+    )
+    if category is None:
+        raise AppValidationError(message="Category not found.", field="category")
+    if category.products.exists():
+        raise AppValidationError(
+            message="Move its products out before deleting this category.", field="category"
+        )
+    category.delete()
+ -> update_category.py -> from django.db import IntegrityError, transaction
+
+from lrb.core.exceptions import AppValidationError
+from lrb.products.selectors.get_category import get_category
+from lrb.products.services.category_name import clean_category_name
+
+
+@transaction.atomic
+def update_category(*, category_id: str, company_id: str, branch_id: str, name: str):
+    category = get_category(
+        category_id=category_id, company_id=company_id, branch_id=branch_id, for_update=True
+    )
+    if category is None:
+        raise AppValidationError(message="Category not found.", field="category")
+    category.name = clean_category_name(name=name)
+    try:
+        category.save(update_fields=["name", "updated_at"])
+    except IntegrityError:
+        raise AppValidationError(message="That category already exists.", field="name")
+    return category
+ -> activate_product.py ->from django.db import transaction
 
 from lrb.core.exceptions import ApplicationError, ErrorCode
 from lrb.products.selectors.get_product import get_product
@@ -12165,7 +12328,7 @@ def update_product(
 
     return product
 
--> graphql -> types.py -> from typing import List
+-> graphql -> types.py -> from typing import List, Optional
 
 import strawberry
 import strawberry_django
@@ -12183,10 +12346,24 @@ class ProductType:
     created_at: auto
     updated_at: auto
 
+    @strawberry_django.field
+    def category_id(self) -> Optional[strawberry.ID]:
+        return self.category_id
+
+    @strawberry_django.field
+    def category_name(self) -> Optional[str]:
+        return self.category.name if self.category_id else None
+
 @strawberry.type
 class ProductConnection:
     items: List[ProductType]
     total_count: int
+
+@strawberry.type
+class ProductCategoryType:
+    id: strawberry.ID
+    name: str
+    product_count: int = 0
 -> inputs.py -> from decimal import Decimal
 from typing import List, Optional
 
@@ -12227,13 +12404,31 @@ class DeactivateProductInput:
 
 @strawberry.input
 class  BulkProductIdsInput:
-    product_ids: List[strawberry.ID] -> payloads.py -> from typing import List, Optional
+    product_ids: List[strawberry.ID]
+
+@strawberry.input
+class CreateProductCategoryInput:
+    name: str
+
+@strawberry.input
+class UpdateProductCategoryInput:
+    category_id: strawberry.ID
+    name: str
+
+@strawberry.input
+class ProductCategoryIdInput:
+    category_id: strawberry.ID
+
+@strawberry.input
+class AssignProductCategoryInput:
+    product_ids: List[strawberry.ID]
+    category_id: Optional[strawberry.ID] = None -> payloads.py ->from typing import List, Optional
 
 import strawberry
 
 from lrb.core.graphql.errors import MutationError
 from lrb.core.graphql.payloads import BulkActionFailure, BulkActionPayload
-from lrb.products.graphql.types import ProductType
+from lrb.products.graphql.types import ProductCategoryType, ProductType
 
 
 @strawberry.type
@@ -12242,9 +12437,14 @@ class ProductMutationPayload:
     product: Optional[ProductType] = None
     errors: Optional[List[MutationError]] = None
 
-
+@strawberry.type
+class ProductCategoryMutationPayload:
+    success: bool
+    category: Optional[ProductCategoryType] = None
+    errors: Optional[List[MutationError]] = None
+    
 ProductBulkActionFailure = BulkActionFailure
-BulkProductActionPayload = BulkActionPayload -> queries.py ->from typing import Optional
+BulkProductActionPayload = BulkActionPayload -> queries.py ->from typing import List, Optional
 
 import strawberry
 
@@ -12253,10 +12453,10 @@ from lrb.authorization.decorators import require_permission
 from lrb.branches.selectors.get_active_branch import get_active_branch
 from lrb.core.graphql.clock import DateRangeInput
 from lrb.products.graphql.inputs import ProductIdInput
-from lrb.products.graphql.types import ProductConnection, ProductType
+from lrb.products.graphql.types import ProductCategoryType, ProductConnection, ProductType
 from lrb.products.selectors.get_product import get_product
 from lrb.products.selectors.list_products import list_products
-
+from lrb.products.selectors.list_categories import list_categories
 
 @strawberry.type
 class ProductQuery:
@@ -12297,6 +12497,16 @@ class ProductQuery:
         )
         return ProductConnection(items=items, total_count=total_count)
 
+@strawberry.type
+class ProductCategoryQuery:
+    @strawberry.field
+    @require_permission("products.view_product")
+    def product_categories(self, info: strawberry.Info) -> List[ProductCategoryType]:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        return list_categories(company_id=str(current.company_id), branch_id=str(branch.pk))
+
+
 -> mutations.py ->import strawberry
 
 from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
@@ -12307,14 +12517,19 @@ from lrb.core.graphql.errors import format_application_error
 from lrb.core.graphql.payloads import SimpleMutationPayload, to_bulk_payload
 from lrb.products.graphql.inputs import (
     ActivateProductInput,
+    AssignProductCategoryInput,
     BulkProductIdsInput,
+    CreateProductCategoryInput,
     CreateProductInput,
     DeactivateProductInput,
     DeleteProductInput,
+    ProductCategoryIdInput,
+    UpdateProductCategoryInput,
     UpdateProductInput,
 )
 from lrb.products.graphql.payloads import (
     BulkProductActionPayload,
+    ProductCategoryMutationPayload,
     ProductMutationPayload,
 )
 from lrb.products.services.activate_product import (
@@ -12335,8 +12550,10 @@ from lrb.products.services.deactivate_product import (
 )
 from lrb.products.services.delete_product import delete_product as delete_product_action
 from lrb.products.services.update_product import update_product as update_product_action
-
-
+from lrb.products.services.create_category import create_category
+from lrb.products.services.update_category import update_category
+from lrb.products.services.delete_category import delete_category
+from lrb.products.services.assign_category import assign_category
 def _scope(info):
     """(user, branch). The branch is validated server-side against the user's access."""
     current = get_current_user_or_raise(info)
@@ -12480,6 +12697,65 @@ class ProductMutation:
             branch_id=str(branch.pk),
         )
         return to_bulk_payload(result)
+
+@strawberry.type
+class ProductCategoryMutation:
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def create_product_category(
+        self, info: strawberry.Info, input: CreateProductCategoryInput
+    ) -> ProductCategoryMutationPayload:
+        current, branch = _scope(info)
+        try:
+            category = create_category(company=current.company, branch=branch, name=input.name)
+            return ProductCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return ProductCategoryMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def update_product_category(
+        self, info: strawberry.Info, input: UpdateProductCategoryInput
+    ) -> ProductCategoryMutationPayload:
+        current, branch = _scope(info)
+        try:
+            category = update_category(
+                category_id=input.category_id, company_id=str(current.company_id),
+                branch_id=str(branch.pk), name=input.name,
+            )
+            return ProductCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return ProductCategoryMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def delete_product_category(
+        self, info: strawberry.Info, input: ProductCategoryIdInput
+    ) -> SimpleMutationPayload:
+        current, branch = _scope(info)
+        try:
+            delete_category(
+                category_id=input.category_id, company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.change_product")
+    def assign_product_category(
+        self, info: strawberry.Info, input: AssignProductCategoryInput
+    ) -> SimpleMutationPayload:
+        current, branch = _scope(info)
+        try:
+            assign_category(
+                product_ids=input.product_ids, category_id=input.category_id,
+                company_id=str(current.company_id), branch_id=str(branch.pk),
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
 
 
 --------------------------------------------------------------------------------------------
@@ -12760,12 +13036,16 @@ from lrb.core.ratelimit.graphql import RateLimitExtension
 schema = strawberry.Schema(query=PlatformQuery, mutation=PlatformMutation, extensions=[RateLimitExtension])
 -> schema.py -> import strawberry
 
+from lrb.accounting.graphql.mutations import AccountingMutation
+from lrb.accounting.graphql.queries import AccountingQuery
 from lrb.accounts.graphql.mutations import UserMutation
 from lrb.accounts.graphql.queries import UserQuery
 from lrb.authorization.graphql.mutations import RoleMutation
 from lrb.authorization.graphql.queries import RoleQuery
 from lrb.branches.graphql.mutations import BranchMutation
 from lrb.branches.graphql.queries import BranchQuery
+from lrb.communication.graphql.mutations import CommunicationMutation
+from lrb.communication.graphql.queries import CommunicationQuery
 from lrb.company.graphql.mutations import CompanyMutation
 from lrb.company.graphql.queries import CompanyQuery
 from lrb.core.graphql.money import MoneyQuery
@@ -12774,19 +13054,19 @@ from lrb.identity.graphql.mutations import AuthMutation
 from lrb.identity.graphql.queries import SessionQuery
 from lrb.inventory.graphql.mutations import InventoryMutation
 from lrb.inventory.graphql.queries import InventoryQuery
-from lrb.products.graphql.mutations import ProductMutation
-from lrb.products.graphql.queries import ProductQuery
+from lrb.notifications.graphql.mutations import NotificationMutation
+from lrb.notifications.graphql.query import NotificationQuery
+from lrb.products.graphql.mutations import ProductCategoryMutation, ProductMutation
+from lrb.products.graphql.queries import ProductCategoryQuery, ProductQuery
 from lrb.purchasing.graphql.mutations import PurchasingMutation
 from lrb.purchasing.graphql.queries import PurchasingQuery
 from lrb.recipes.graphql.mutations import RecipeMutation
 from lrb.recipes.graphql.queries import RecipeQuery
+from lrb.reports.graphql.queries import ReportQuery
 from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
 from lrb.customers.graphql.queries import CustomerQuery
 from lrb.customers.graphql.mutations import CustomerMutation
-from lrb.accounting.graphql.queries import AccountingQuery
-from lrb.accounting.graphql.mutations import AccountingMutation
-from lrb.reports.graphql.mutations import ReportQuery
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -12810,10 +13090,13 @@ class Query(
     RecipeQuery,
     PurchasingQuery,
     SalesQuery,
-    ProductQuery,
-    CustomerQuery,
     AccountingQuery,
+    ProductQuery,
+    ProductCategoryQuery,
+    CustomerQuery,
     ReportQuery,
+    CommunicationQuery,
+    NotificationQuery,
     TimeQuery,
     MoneyQuery,
     PhoneQuery,
@@ -12833,9 +13116,12 @@ class Mutation(
     PurchasingMutation,
     RecipeMutation,
     SalesMutation,
-    ProductMutation,
-    CustomerMutation,
     AccountingMutation,
+    CommunicationMutation,
+    ProductMutation,
+    ProductCategoryMutation,
+    NotificationMutation,
+    CustomerMutation,
     PosMutation,
 ):
     pass
@@ -19917,3 +20203,546 @@ class ReportQuery:
     def stock_report(self, info: strawberry.Info, date_range: DateRangeInput) -> types.StockReportType:
         user = get_current_user_or_raise(info)
         return mappers.to_stock_report(get_cached_stock_report(**_args(info, user, date_range)))
+
+
+--------------------------------------------------------------------------------------------
+
+COMMUNICATION APP
+
+--------------------------------------------------------------------------------------------
+tasks.py -> from celery import shared_task
+from django_tenants.utils import get_tenant_model, tenant_context
+
+from lrb.communication.services.deliver_batch import deliver_batch
+
+
+@shared_task(name="lrb.communication.send_batch", ignore_result=True, soft_time_limit=280)
+def send_batch_task(*, company_id: str, batch_id: str) -> None:
+    tenant = get_tenant_model().objects.filter(pk=company_id).first()
+    if tenant is None or not tenant.is_active:
+        return
+    with tenant_context(tenant):
+        deliver_batch(company_id=company_id, batch_id=batch_id)
+-> permissions.py ->  # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("communication.view_messages", "Can view sent messages and templates", "communication"),
+    ("communication.send_sms", "Can send SMS (costs money)", "communication"),
+    ("communication.manage_template", "Can create and edit message templates", "communication"),
+]
+ -> gateway.py -> """The only file that talks to the SMS provider. SMS_BACKEND = "console" (default) | "africastalking"."""
+import json
+import logging
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
+
+
+class SmsError(Exception):
+    pass
+
+
+def send_sms(*, phone: str, body: str) -> str:
+    """Returns the provider's message id, or raises SmsError."""
+    if getattr(settings, "SMS_BACKEND", "console") != "africastalking":
+        logger.info("SMS (console) to %s: %s", phone, body)
+        return "console"
+
+    username, sender = settings.AT_USERNAME, getattr(settings, "AT_SENDER_ID", "")
+    headers = {"apiKey": settings.AT_API_KEY, "Accept": "application/json"}
+    if username == "sandbox":  # the sandbox uses the older form-encoded endpoint
+        url = "https://api.sandbox.africastalking.com/version1/messaging"
+        data = {"username": username, "to": phone, "message": body, **({"from": sender} if sender else {})}
+        payload = urlencode(data).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        url = "https://api.africastalking.com/version1/messaging/bulk"
+        data = {"username": username, "phoneNumbers": [phone], "message": body,
+                **({"senderId": sender} if sender else {})}
+        payload = json.dumps(data).encode()
+        headers["Content-Type"] = "application/json"
+
+    try:
+        with urlopen(Request(url, data=payload, headers=headers), timeout=15) as response:
+            recipient = json.load(response)["SMSMessageData"]["Recipients"][0]
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        # The provider may or may not have accepted it, so this is never retried automatically.
+        raise SmsError("No clear answer from the SMS provider. Check before resending.") from exc
+    if recipient.get("statusCode") not in (100, 101, 102):
+        raise SmsError(str(recipient.get("status", "Rejected"))[:200])
+    return str(recipient.get("messageId", ""))[:100]
+ -> apps.py ->  from django.apps import AppConfig
+
+
+class CommunicationConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.communication"
+    label = "communication"
+ -> selectors ->  list_messaging.py ->  from lrb.communication.models import Message, MessageTemplate
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+
+
+def list_messages(*, company_id, limit=None, offset=0):
+    company_id = require_company_id(company_id)
+    qs = Message.objects.filter(company_id=company_id).select_related("customer")
+    return paginate_queryset(qs, limit=limit, offset=offset)
+
+
+def list_templates(*, company_id):
+    return MessageTemplate.objects.filter(company_id=require_company_id(company_id), is_active=True)
+ -> services -> deliver_batch.py ->  from lrb.communication.gateway import SmsError, send_sms
+from lrb.communication.models import Message, MessageStatus
+from lrb.core.tenancy import require_company_id
+
+
+def deliver_batch(*, company_id: str, batch_id: str) -> None:
+    company_id = require_company_id(company_id)
+    queued = Message.objects.filter(company_id=company_id, batch_id=batch_id, status=MessageStatus.QUEUED)
+    for message in list(queued):
+        # Claim the row first, so two workers can never send the same SMS.
+        if not queued.filter(pk=message.pk).update(status=MessageStatus.SENDING):
+            continue
+        try:
+            message.provider_id = send_sms(phone=message.phone, body=message.body)
+            message.status = MessageStatus.SENT
+        except SmsError as exc:
+            message.status, message.error = MessageStatus.FAILED, str(exc)[:200]
+        message.save(update_fields=["status", "provider_id", "error", "updated_at"])
+->  save_template.py ->  from django.db import IntegrityError, transaction
+
+from lrb.communication.models import MessageTemplate
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.tenancy import require_company_id
+
+
+@transaction.atomic
+def save_template(*, company_id, name: str, body: str, template_id=None, is_active: bool = True) -> MessageTemplate:
+    company_id = require_company_id(company_id)
+    name, body = (name or "").strip(), (body or "").strip()
+    if not 2 <= len(name) <= 80:
+        raise AppValidationError(message="Name must be 2 to 80 characters.", field="name")
+    if not 1 <= len(body) <= 480:
+        raise AppValidationError(message="Message must be 1 to 480 characters.", field="body")
+    template = MessageTemplate(company_id=company_id)
+    if template_id:
+        template = MessageTemplate.objects.select_for_update().filter(pk=template_id, company_id=company_id).first()
+        if template is None:
+            raise AppValidationError(message="Template not found.", field="template_id")
+    template.name, template.body, template.is_active = name, body, is_active
+    try:
+        with transaction.atomic():
+            template.save()
+    except IntegrityError:
+        raise BusinessRuleViolationError(message="A template with this name already exists.")
+    return template
+-> send_messages.py -> from django.db import transaction
+
+from lrb.communication.models import Message
+from lrb.core.exceptions import AppValidationError
+from lrb.core.phone import MOBILE, normalize_phone, resolve_region
+from lrb.core.tenancy import require_company_id
+from lrb.customers.selectors.list_customers import list_customers
+
+AUDIENCES = ("number", "all", "owing")
+MAX_RECIPIENTS = 500
+MAX_BODY = 480
+
+
+def _render(*, body: str, name: str, business: str) -> str:
+    # Plain replace, never str.format(): user text must not reach Python attributes.
+    return body.replace("{name}", name).replace("{business}", business)[:640]
+
+
+@transaction.atomic
+def send_messages(*, company, user, body: str, audience: str, batch_id, phone: str = "") -> int:
+    company_id = require_company_id(company.pk)
+    body = (body or "").strip()
+    if not body or len(body) > MAX_BODY:
+        raise AppValidationError(message=f"Write a message of 1 to {MAX_BODY} characters.", field="body")
+    if audience not in AUDIENCES:
+        raise AppValidationError(message="Choose who to send to.", field="audience")
+
+    existing = Message.objects.filter(company_id=company_id, batch_id=batch_id).count()
+    if existing:
+        return existing
+
+    if audience == "number":
+        number = normalize_phone(value=phone, region=resolve_region(company.country), policy=MOBILE)
+        recipients = [(None, number, "")]
+    else:
+        customers = list_customers(company_id=company_id, owing_only=audience == "owing").filter(is_active=True)
+        recipients = [(c.pk, c.phone, c.name) for c in customers[: MAX_RECIPIENTS + 1]]
+    if not recipients:
+        raise AppValidationError(message="Nobody matches that choice.", field="audience")
+    if len(recipients) > MAX_RECIPIENTS:
+        raise AppValidationError(message=f"One send is limited to {MAX_RECIPIENTS} people.", field="audience")
+
+    Message.objects.bulk_create([
+        Message(company_id=company_id, customer_id=customer_id, phone=number,
+                body=_render(body=body, name=name, business=company.name),
+                batch_id=batch_id, created_by=user)
+        for customer_id, number, name in recipients
+    ])
+
+    from lrb.communication.tasks import send_batch_task
+
+    transaction.on_commit(lambda: send_batch_task.delay(company_id=company_id, batch_id=str(batch_id)))
+    return len(recipients)
+-> graphql -> types.py -> from datetime import datetime
+from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class MessageType:
+    id: strawberry.ID
+    phone: str
+    recipient: str
+    body: str
+    status: str
+    error: str
+    created_at: datetime
+
+
+@strawberry.type
+class MessagePageType:
+    items: List[MessageType]
+    total_count: int
+
+
+@strawberry.type
+class MessageTemplateType:
+    id: strawberry.ID
+    name: str
+    body: str
+
+
+@strawberry.type
+class CommunicationPayload:
+    success: bool
+    recipients: int = 0
+    errors: Optional[List[MutationError]] = None
+
+
+@strawberry.input
+class SendSmsInput:
+    body: str
+    audience: str
+    batch_id: strawberry.ID
+    phone: str = ""
+
+
+@strawberry.input
+class TemplateInput:
+    name: str
+    body: str
+    template_id: Optional[strawberry.ID] = None
+    is_active: bool = True
+-> queries.py ->  from typing import List, Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.communication.graphql import types
+from lrb.communication.selectors.list_messaging import list_messages, list_templates
+
+
+@strawberry.type
+class CommunicationQuery:
+    @strawberry.field
+    @require_permission("communication.view_messages")
+    def messages(self, info: strawberry.Info, limit: Optional[int] = None, offset: int = 0) -> types.MessagePageType:
+        user = get_current_user_or_raise(info)
+        items, total = list_messages(company_id=user.company_id, limit=limit, offset=offset)
+        return types.MessagePageType(total_count=total, items=[
+            types.MessageType(id=m.pk, phone=m.phone, recipient=m.customer.name if m.customer else "",
+                              body=m.body, status=m.status, error=m.error, created_at=m.created_at)
+            for m in items
+        ])
+
+    @strawberry.field
+    @require_permission("communication.view_messages")
+    def message_templates(self, info: strawberry.Info) -> List[types.MessageTemplateType]:
+        user = get_current_user_or_raise(info)
+        return [types.MessageTemplateType(id=t.pk, name=t.name, body=t.body)
+                for t in list_templates(company_id=user.company_id)]
+-> mutations.py -> from dataclasses import asdict
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.communication.graphql import types
+from lrb.communication.services.save_template import save_template
+from lrb.communication.services.send_messages import send_messages
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+
+
+def _run(action) -> types.CommunicationPayload:
+    try:
+        result = action()
+    except ApplicationError as e:
+        return types.CommunicationPayload(success=False, errors=[format_application_error(e)])
+    return types.CommunicationPayload(success=True, recipients=result if isinstance(result, int) else 0)
+
+
+@strawberry.type
+class CommunicationMutation:
+    @strawberry.mutation
+    @require_permission("communication.send_sms")
+    def send_sms(self, info: strawberry.Info, input: types.SendSmsInput) -> types.CommunicationPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: send_messages(company=user.company, user=user, **asdict(input)))
+
+    @strawberry.mutation
+    @require_permission("communication.manage_template")
+    def save_message_template(self, info: strawberry.Info, input: types.TemplateInput) -> types.CommunicationPayload:
+        user = get_current_user_or_raise(info)
+        return _run(lambda: save_template(company_id=user.company_id, **asdict(input)))
+
+
+--------------------------------------------------------------------------------------------
+
+NOTIFICATIONS APP
+
+--------------------------------------------------------------------------------------------
+tasks.py -> from celery import shared_task
+from django_tenants.utils import get_tenant_model, tenant_context
+
+from lrb.notifications.services.sync_low_stock import sync_low_stock
+
+
+@shared_task(name="lrb.notifications.sync_all", ignore_result=True, soft_time_limit=280)
+def sync_all_task() -> None:
+    for tenant in get_tenant_model().objects.filter(is_active=True).exclude(schema_name="public"):
+        with tenant_context(tenant):
+            sync_low_stock(company_id=tenant.pk)
+ -> permissions.py ->  PERMISSION_REGISTRY = [
+    ("notifications.view_notification", "Can view notifications", "notifications"),
+]
+-> models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+
+
+class Notification(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="notifications")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="notifications")
+    key = models.CharField(max_length=100)
+    title = models.CharField(max_length=120)
+    body = models.CharField(max_length=400)
+    href = models.CharField(max_length=200, blank=True)
+    # A permission codename, never a role: only holders see this notification.
+    permission = models.CharField(max_length=100)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["company", "key"], condition=Q(resolved_at__isnull=True), name="uniq_open_notification"
+            )
+        ]
+
+
+class NotificationRead(BaseModel):
+    notification = models.ForeignKey(Notification, on_delete=models.CASCADE, related_name="reads")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["notification", "user"], name="uniq_notification_read")]
+-> apps.py->  from django.apps import AppConfig
+
+
+class NotificationsConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.notifications"
+    label = "notifications"
+-> selectors -> list_low_materials.py -> from django.db.models import F
+
+from lrb.core.tenancy import require_company_id
+from lrb.inventory.models import RawMaterial
+
+
+def list_low_materials(*, company_id):
+    return RawMaterial.objects.filter(
+        company_id=require_company_id(company_id),
+        is_active=True,
+        reorder_level__gt=0,
+        stock_item__quantity_on_hand__lte=F("reorder_level"),
+    ).select_related("stock_item")
+ -> visible_notifications.py -> from django.db.models import Exists, OuterRef
+
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.notifications.models import Notification, NotificationRead
+
+
+def visible_notifications(*, company_id, branch_id, user):
+    qs = Notification.objects.filter(
+        company_id=require_company_id(company_id),
+        branch_id=require_branch_id(branch_id),
+        resolved_at__isnull=True,
+    )
+    codes = qs.order_by().values_list("permission", flat=True).distinct()
+    allowed = [code for code in codes if user_has_permission(user=user, codename=code)]
+    read = NotificationRead.objects.filter(notification=OuterRef("pk"), user=user)
+    return qs.filter(permission__in=allowed).annotate(is_read=Exists(read))
+ -> services -> mark_read.py -> from django.db import transaction
+
+from lrb.notifications.models import NotificationRead
+from lrb.notifications.selectors.visible_notifications import visible_notifications
+
+
+@transaction.atomic
+def mark_read(*, company_id, branch_id, user, notification_id=None) -> None:
+    """notification_id=None marks everything this user can see."""
+    qs = visible_notifications(company_id=company_id, branch_id=branch_id, user=user)
+    if notification_id:
+        qs = qs.filter(pk=notification_id)
+    NotificationRead.objects.bulk_create(
+        [NotificationRead(notification=n, user=user) for n in qs.filter(is_read=False)],
+        ignore_conflicts=True,
+    )
+ -> sync_low_stock.py -> from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.tenancy import require_company_id
+from lrb.notifications.models import Notification
+from lrb.notifications.selectors.list_low_materials import list_low_materials
+
+
+@transaction.atomic
+def sync_low_stock(*, company_id) -> None:
+    """Open one alert per low material and close alerts for restocked ones."""
+    company_id = require_company_id(company_id)
+    low = {f"low_stock:{m.pk}": m for m in list_low_materials(company_id=company_id)}
+    open_alerts = Notification.objects.filter(
+        company_id=company_id, key__startswith="low_stock:", resolved_at__isnull=True
+    )
+    open_alerts.exclude(key__in=low).update(resolved_at=timezone.now())
+    existing = set(open_alerts.values_list("key", flat=True))
+    Notification.objects.bulk_create(
+        [
+            Notification(
+                company_id=company_id,
+                branch_id=m.branch_id,
+                key=key,
+                title=f"Low stock: {m.name}"[:120],
+                body=f"{m.stock_item.quantity_on_hand} {m.unit} left (reorder at {m.reorder_level}).",
+                href="/dashboard/inventory",
+                permission="inventory.view_rawmaterial",
+            )
+            for key, m in low.items()
+            if key not in existing
+        ],
+        ignore_conflicts=True,
+    )
+-> graphql -> types.py -> from datetime import datetime
+from typing import List
+
+import strawberry
+
+
+@strawberry.type
+class NotificationType:
+    id: strawberry.ID
+    title: str
+    body: str
+    href: str
+    is_read: bool
+    created_at: datetime
+
+
+@strawberry.type
+class NotificationPageType:
+    items: List[NotificationType]
+    total_count: int
+    unread_count: int
+-> inputs.py -> from typing import Optional
+
+import strawberry
+
+
+@strawberry.input
+class MarkReadInput:
+    notification_id: Optional[strawberry.ID] = None
+ -> payload.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class NotificationPayload:
+    success: bool
+    errors: Optional[List[MutationError]] = None
+ -> query.py -> from typing import Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.pagination import paginate_queryset
+from lrb.notifications.graphql import types
+from lrb.notifications.selectors.visible_notifications import visible_notifications
+
+
+@strawberry.type
+class NotificationQuery:
+    @strawberry.field
+    @require_permission("notifications.view_notification")
+    def notifications(
+        self, info: strawberry.Info, limit: Optional[int] = None, offset: int = 0
+    ) -> types.NotificationPageType:
+        user = get_current_user_or_raise(info)
+        qs = visible_notifications(
+            company_id=user.company_id, branch_id=get_active_branch(info, user=user).pk, user=user
+        )
+        items, total = paginate_queryset(qs, limit=limit, offset=offset)
+        return types.NotificationPageType(
+            total_count=total,
+            unread_count=qs.filter(is_read=False).count(),
+            items=[
+                types.NotificationType(id=n.pk, title=n.title, body=n.body, href=n.href,
+                                       is_read=n.is_read, created_at=n.created_at)
+                for n in items
+            ],
+        )
+-> mutations.py -> import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.notifications.graphql.inputs import MarkReadInput
+from lrb.notifications.graphql.payload import NotificationPayload
+from lrb.notifications.services.mark_read import mark_read
+
+
+@strawberry.type
+class NotificationMutation:
+    @strawberry.mutation
+    @require_permission("notifications.view_notification")
+    def mark_notifications_read(self, info: strawberry.Info, input: MarkReadInput) -> NotificationPayload:
+        user = get_current_user_or_raise(info)
+        try:
+            mark_read(company_id=user.company_id, branch_id=get_active_branch(info, user=user).pk,
+                      user=user, notification_id=input.notification_id)
+        except ApplicationError as e:
+            return NotificationPayload(success=False, errors=[format_application_error(e)])
+        return NotificationPayload(success=True)

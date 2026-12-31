@@ -8,14 +8,19 @@ from lrb.core.graphql.errors import format_application_error
 from lrb.core.graphql.payloads import SimpleMutationPayload, to_bulk_payload
 from lrb.products.graphql.inputs import (
     ActivateProductInput,
+    AssignProductCategoryInput,
     BulkProductIdsInput,
+    CreateProductCategoryInput,
     CreateProductInput,
     DeactivateProductInput,
     DeleteProductInput,
+    ProductCategoryIdInput,
+    UpdateProductCategoryInput,
     UpdateProductInput,
 )
 from lrb.products.graphql.payloads import (
     BulkProductActionPayload,
+    ProductCategoryMutationPayload,
     ProductMutationPayload,
 )
 from lrb.products.services.activate_product import (
@@ -36,8 +41,10 @@ from lrb.products.services.deactivate_product import (
 )
 from lrb.products.services.delete_product import delete_product as delete_product_action
 from lrb.products.services.update_product import update_product as update_product_action
-
-
+from lrb.products.services.create_category import create_category
+from lrb.products.services.update_category import update_category
+from lrb.products.services.delete_category import delete_category
+from lrb.products.services.assign_category import assign_category
 def _scope(info):
     """(user, branch). The branch is validated server-side against the user's access."""
     current = get_current_user_or_raise(info)
@@ -181,3 +188,62 @@ class ProductMutation:
             branch_id=str(branch.pk),
         )
         return to_bulk_payload(result)
+
+@strawberry.type
+class ProductCategoryMutation:
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def create_product_category(
+        self, info: strawberry.Info, input: CreateProductCategoryInput
+    ) -> ProductCategoryMutationPayload:
+        current, branch = _scope(info)
+        try:
+            category = create_category(company=current.company, branch=branch, name=input.name)
+            return ProductCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return ProductCategoryMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def update_product_category(
+        self, info: strawberry.Info, input: UpdateProductCategoryInput
+    ) -> ProductCategoryMutationPayload:
+        current, branch = _scope(info)
+        try:
+            category = update_category(
+                category_id=input.category_id, company_id=str(current.company_id),
+                branch_id=str(branch.pk), name=input.name,
+            )
+            return ProductCategoryMutationPayload(success=True, category=category)
+        except ApplicationError as e:
+            return ProductCategoryMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.manage_category")
+    def delete_product_category(
+        self, info: strawberry.Info, input: ProductCategoryIdInput
+    ) -> SimpleMutationPayload:
+        current, branch = _scope(info)
+        try:
+            delete_category(
+                category_id=input.category_id, company_id=str(current.company_id),
+                branch_id=str(branch.pk),
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+    @strawberry.mutation
+    @require_permission("products.change_product")
+    def assign_product_category(
+        self, info: strawberry.Info, input: AssignProductCategoryInput
+    ) -> SimpleMutationPayload:
+        current, branch = _scope(info)
+        try:
+            assign_category(
+                product_ids=input.product_ids, category_id=input.category_id,
+                company_id=str(current.company_id), branch_id=str(branch.pk),
+            )
+            return SimpleMutationPayload(success=True)
+        except ApplicationError as e:
+            return SimpleMutationPayload(success=False, errors=[format_application_error(e)])

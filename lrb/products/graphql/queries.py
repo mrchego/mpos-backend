@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 
 import strawberry
 
@@ -7,10 +7,10 @@ from lrb.authorization.decorators import require_permission
 from lrb.branches.selectors.get_active_branch import get_active_branch
 from lrb.core.graphql.clock import DateRangeInput
 from lrb.products.graphql.inputs import ProductIdInput
-from lrb.products.graphql.types import ProductConnection, ProductType
+from lrb.products.graphql.types import ProductCategoryType, ProductConnection, ProductType
 from lrb.products.selectors.get_product import get_product
 from lrb.products.selectors.list_products import list_products
-
+from lrb.products.selectors.list_categories import list_categories
 
 @strawberry.type
 class ProductQuery:
@@ -50,3 +50,12 @@ class ProductQuery:
             offset=offset,
         )
         return ProductConnection(items=items, total_count=total_count)
+
+@strawberry.type
+class ProductCategoryQuery:
+    @strawberry.field
+    @require_permission("products.view_product")
+    def product_categories(self, info: strawberry.Info) -> List[ProductCategoryType]:
+        current = get_current_user_or_raise(info)
+        branch = get_active_branch(info, user=current)
+        return list_categories(company_id=str(current.company_id), branch_id=str(branch.pk))

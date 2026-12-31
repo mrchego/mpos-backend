@@ -181,6 +181,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
     "posLogin": OperationRule("pos_pin", 1, ("input", "handle")),
     "verifyActingPin": OperationRule("pos_pin", 1, ("input", "handle")),
     "changePosPin": OperationRule("password_change", 1),
+    "sendSms": OperationRule("invite", 1),
 
     **{
         name: OperationRule("heavy", 1)
