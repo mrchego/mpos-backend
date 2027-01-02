@@ -14,11 +14,10 @@ def search_products(
     branch_id = require_branch_id(branch_id)
     qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if query:
-        qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query))
+        qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query) | Q(barcode__icontains=query))
     if is_active is not None:
         qs = qs.filter(is_active=is_active)
     return qs.order_by("name")
-
 
 # 1. Purpose
 

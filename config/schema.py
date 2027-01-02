@@ -31,6 +31,8 @@ from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
 from lrb.customers.graphql.queries import CustomerQuery
 from lrb.customers.graphql.mutations import CustomerMutation
+from lrb.invoicing.graphql.mutations import InvoicingMutation
+from lrb.invoicing.graphql.query import InvoicingQuery
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -38,6 +40,8 @@ from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
 from lrb.pos.graphql.queries import PosQuery
 from lrb.pos.graphql.mutations import PosMutation
+from lrb.stocktake.graphql.mutations import StockTakeMutation
+from lrb.stocktake.graphql.query import StockTakeQuery
 from lrb.transfers.graphql.mutations import TransferMutation
 from lrb.transfers.graphql.queries import TransferQuery
 
@@ -54,6 +58,7 @@ class Query(
     BranchQuery,
     InventoryQuery,
     TransferQuery,
+    StockTakeQuery,
     RecipeQuery,
     PurchasingQuery,
     SalesQuery,
@@ -61,6 +66,7 @@ class Query(
     ProductQuery,
     ProductCategoryQuery,
     CustomerQuery,
+    InvoicingQuery,
     ReportQuery,
     CommunicationQuery,
     NotificationQuery,
@@ -81,6 +87,7 @@ class Mutation(
     BranchMutation,
     InventoryMutation,
     TransferMutation,
+    StockTakeMutation,
     PurchasingMutation,
     RecipeMutation,
     SalesMutation,
@@ -90,6 +97,7 @@ class Mutation(
     ProductCategoryMutation,
     NotificationMutation,
     CustomerMutation,
+    InvoicingMutation,
     PosMutation,
 ):
     pass

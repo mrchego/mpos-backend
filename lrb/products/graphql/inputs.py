@@ -2,6 +2,7 @@ from decimal import Decimal
 from typing import List, Optional
 
 import strawberry
+from strawberry.file_uploads import Upload
 
 
 @strawberry.input
@@ -10,6 +11,9 @@ class CreateProductInput:
     sku:str
     price: Decimal
     is_active: bool = True
+    barcode: str = ""
+    tax_class: str = "standard"
+    image: Optional[Upload] = None
 
 
 @strawberry.input
@@ -19,6 +23,10 @@ class UpdateProductInput:
     sku: Optional[str] = None
     price: Optional[Decimal] = None
     is_active: Optional[bool] = None
+    barcode: Optional[str] = None
+    tax_class: Optional[str] = None
+    image: Optional[Upload] = None
+    remove_image: bool = False
 
 @strawberry.input
 class DeleteProductInput:
@@ -57,3 +65,9 @@ class ProductCategoryIdInput:
 class AssignProductCategoryInput:
     product_ids: List[strawberry.ID]
     category_id: Optional[strawberry.ID] = None
+
+@strawberry.input
+class ImportProductsInput:
+    file: Upload
+    dry_run: bool = True  # preview unless the client explicitly asks to write
+    update_existing: bool = False

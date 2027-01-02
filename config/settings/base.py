@@ -105,12 +105,14 @@ TENANT_APPS = [
     "lrb.sales.apps.SalesConfig",
     "lrb.accounting.apps.AccountingConfig",
     "lrb.customers.apps.CustomersConfig",
+    "lrb.invoicing.apps.InvoicingConfig",
     "lrb.reports.apps.ReportsConfig",
     "lrb.products.apps.ProductsConfig",
     "lrb.communication.apps.CommunicationConfig",
     "lrb.notifications.apps.NotificationsConfig",
     "lrb.dashboard.apps.DashboardConfig",
     "lrb.pos.apps.PosConfig",
+    "lrb.stocktake.apps.StocktakeConfig",
 ]
 
 # https://docs.djangoproject.com/en/dev/ref/settings/#installed-apps

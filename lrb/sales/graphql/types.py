@@ -14,6 +14,8 @@ class MenuItemType:
     name: str
     price: Decimal
     portions_left: Optional[int]
+    barcode: str = ""
+    image_url: Optional[str] = None
 
 
 @strawberry.type

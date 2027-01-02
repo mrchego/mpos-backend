@@ -9,6 +9,7 @@ PERMISSION_REGISTRY = [
     ("products.bulk_activate_products", "Can bulk activate products", "products"),
     ("products.bulk_deactivate_products", "Can bulk deactivate products", "products"),
     ("products.bulk_delete_product", "Can bulk delete products", "products"),
+    ("products.import_product", "Can import products from a file", "products"),
     ("products.manage_category", "Can manage product categories", "products"),
 ]
 

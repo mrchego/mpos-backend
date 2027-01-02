@@ -2,6 +2,7 @@ from django.db import transaction
 
 from lrb.core.exceptions import ApplicationError, ErrorCode
 from lrb.products.selectors.get_product import get_product
+from lrb.products.services.product_fields import delete_image_after_commit
 
 
 @transaction.atomic
@@ -13,8 +14,10 @@ def delete_product(*, product_id: str, company_id: str, branch_id: str) -> bool:
         raise ApplicationError(
             message="Product not found.", code=ErrorCode.VALIDATION_ERROR
         )
+    delete_image_after_commit(product.image)
     product.delete()
     return True
+
 
 # 1. Purpose
 

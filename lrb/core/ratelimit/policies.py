@@ -190,7 +190,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
             "bulkDeactivateProducts", "bulkDeactivateUsers", "bulkDeleteProduct",
             "bulkDeleteUsers", "bulkForcePasswordReset", "bulkLockUsers",
             "bulkRemoveRole", "bulkRestoreUsers", "bulkRevokeInvitations",
-            "bulkUnlockUsers",
+            "bulkUnlockUsers","importProducts",
         )
     },
 }

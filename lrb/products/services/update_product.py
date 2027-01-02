@@ -3,17 +3,24 @@ from django.db import IntegrityError, transaction
 from lrb.core.exceptions import (
     AppValidationError,
     ApplicationError,
-    BusinessRuleViolationError,
     ErrorCode,
 )
 from lrb.core.money.amounts import validate_money_amount
 from lrb.core.money.company import get_company_currency
 from lrb.products.selectors.get_product import get_product
+from lrb.products.services.product_fields import (
+    clean_barcode,
+    clean_image,
+    clean_tax_class,
+    delete_image_after_commit,
+)
+from lrb.products.services.unique_errors import raise_unique_violation
 
 
 @transaction.atomic
 def update_product(
-    *, product_id, company_id, branch_id, name=None, sku=None, price=None, is_active=None
+    *, product_id, company_id, branch_id, name=None, sku=None, price=None, is_active=None,
+    barcode=None, tax_class=None, image=None, remove_image=False,
 ):
     # 1. Lock company settings first and get its currency.
     currency = get_company_currency(company_id=company_id, lock=True).code
@@ -62,18 +69,25 @@ def update_product(
     if is_active is not None:
         product.is_active = is_active
 
-    # 7. Save changes.
+    # 7. Barcode ("" clears it), tax class and picture.
+    if barcode is not None:
+        product.barcode = clean_barcode(barcode)
+    if tax_class is not None:
+        product.tax_class = clean_tax_class(tax_class)
+    if image is not None:
+        image = clean_image(image)
+    if image is not None or remove_image:
+        delete_image_after_commit(product.image)
+        product.image = image
+
+    # 8. Save changes.
     try:
         product.save()
     except IntegrityError as e:
-        if "unique_product_sku_per_branch" in str(e):
-            raise BusinessRuleViolationError(
-                message="A product with this SKU already exists in this branch.",
-                code=ErrorCode.BUSINESS_RULE,
-            )
-        raise
+        raise_unique_violation(e)
 
     return product
+
 
 
 

@@ -4,7 +4,7 @@ import strawberry
 
 from lrb.core.graphql.errors import MutationError
 from lrb.core.graphql.payloads import BulkActionFailure, BulkActionPayload
-from lrb.products.graphql.types import ProductCategoryType, ProductType
+from lrb.products.graphql.types import ImportRowError, ProductCategoryType, ProductType
 
 
 @strawberry.type
@@ -21,3 +21,15 @@ class ProductCategoryMutationPayload:
     
 ProductBulkActionFailure = BulkActionFailure
 BulkProductActionPayload = BulkActionPayload
+
+
+@strawberry.type
+class ImportProductsPayload:
+    success: bool
+    applied: bool = False
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    new_categories: List[str] = strawberry.field(default_factory=list)
+    row_errors: List[ImportRowError] = strawberry.field(default_factory=list)
+    errors: Optional[List[MutationError]] = None

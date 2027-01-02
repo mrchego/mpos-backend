@@ -3,6 +3,7 @@ from typing import List, Optional
 import strawberry
 import strawberry_django
 from strawberry import auto
+from lrb.accounts.graphql.types import ImageType
 from lrb.products.models import Product
 
 
@@ -12,9 +13,15 @@ class ProductType:
     name: auto
     sku: auto
     price: auto
+    barcode: auto
+    tax_class: auto
     is_active: auto
     created_at: auto
     updated_at: auto
+
+    @strawberry_django.field
+    def image(self) -> Optional[ImageType]:
+        return ImageType(url=self.image.url, name=self.image.name) if self.image else None
 
     @strawberry_django.field
     def category_id(self) -> Optional[strawberry.ID]:
@@ -35,6 +42,10 @@ class ProductCategoryType:
     name: str
     product_count: int = 0
 
+@strawberry.type
+class ImportRowError:
+    line: int
+    message: str
 
 
 # 1. Purpose

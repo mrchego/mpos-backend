@@ -3,6 +3,13 @@ from django.db import models
 from lrb.core.models.base import BaseModel
 from lrb.core.models.fields import MoneyField
 from django.db.models.functions import Lower
+from lrb.products.upload_paths import product_image_upload_path
+
+class TaxClass(models.TextChoices):
+    STANDARD = "standard", "Standard rated"
+    ZERO_RATED = "zero_rated", "Zero rated"
+    EXEMPT = "exempt", "Exempt"
+
 
 class Product(BaseModel):
     company = models.ForeignKey(
@@ -20,6 +27,9 @@ class Product(BaseModel):
     name = models.CharField(max_length=255)
     sku = models.CharField(max_length=100)
     price = MoneyField()
+    barcode = models.CharField(max_length=64, blank=True, default="")
+    tax_class = models.CharField(max_length=20, choices=TaxClass.choices, default=TaxClass.STANDARD)
+    image = models.ImageField(upload_to=product_image_upload_path, blank=True, null=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -29,7 +39,12 @@ class Product(BaseModel):
             # but only once inside a branch.
             models.UniqueConstraint(
                 fields=["branch", "sku"], name="unique_product_sku_per_branch"
-            )
+            ),
+            # Optional, so only non-empty barcodes have to be unique.
+            models.UniqueConstraint(
+                fields=["branch", "barcode"], condition=~models.Q(barcode=""),
+                name="unique_product_barcode_per_branch",
+            ),
         ]
         indexes = [models.Index(fields=["branch", "is_active"], name="product_branch_active_idx")]
 

@@ -14,12 +14,14 @@ from lrb.products.graphql.inputs import (
     CreateProductInput,
     DeactivateProductInput,
     DeleteProductInput,
+    ImportProductsInput,
     ProductCategoryIdInput,
     UpdateProductCategoryInput,
     UpdateProductInput,
 )
 from lrb.products.graphql.payloads import (
     BulkProductActionPayload,
+    ImportProductsPayload,
     ProductCategoryMutationPayload,
     ProductMutationPayload,
 )
@@ -45,6 +47,10 @@ from lrb.products.services.create_category import create_category
 from lrb.products.services.update_category import update_category
 from lrb.products.services.delete_category import delete_category
 from lrb.products.services.assign_category import assign_category
+from lrb.products.services.import_products import import_products as import_products_action
+from lrb.products.graphql.types import ImportRowError
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+
 def _scope(info):
     """(user, branch). The branch is validated server-side against the user's access."""
     current = get_current_user_or_raise(info)
@@ -67,6 +73,9 @@ class ProductMutation:
                 sku=input.sku,
                 price=input.price,
                 is_active=input.is_active,
+                barcode=input.barcode,
+                tax_class=input.tax_class,
+                image=input.image,
             )
             return ProductMutationPayload(success=True, product=product)
         except ApplicationError as e:
@@ -89,12 +98,44 @@ class ProductMutation:
                 sku=input.sku,
                 price=input.price,
                 is_active=input.is_active,
+                barcode=input.barcode,
+                tax_class=input.tax_class,
+                image=input.image,
+                remove_image=input.remove_image,
             )
             return ProductMutationPayload(success=True, product=product)
         except ApplicationError as e:
             return ProductMutationPayload(
                 success=False, errors=[format_application_error(e)]
             )
+
+    @strawberry.mutation
+    @require_permission("products.import_product")
+    def import_products(
+        self, info: strawberry.Info, input: ImportProductsInput
+    ) -> ImportProductsPayload:
+        current, branch = _scope(info)
+        try:
+            result = import_products_action(
+                company=current.company,
+                branch=branch,
+                file=input.file,
+                dry_run=input.dry_run,
+                update_existing=input.update_existing,
+                can_change=user_has_permission(user=current, codename="products.change_product"),
+                can_manage_category=user_has_permission(user=current, codename="products.manage_category"),
+            )
+        except ApplicationError as e:
+            return ImportProductsPayload(success=False, errors=[format_application_error(e)])
+        return ImportProductsPayload(
+            success=not result.row_errors,
+            applied=result.applied,
+            created=result.created,
+            updated=result.updated,
+            skipped=result.skipped,
+            new_categories=result.new_categories,
+            row_errors=[ImportRowError(line=n, message=m) for n, m in result.row_errors],
+        )
 
     @strawberry.mutation
     @require_permission("products.delete_product")
@@ -247,3 +288,5 @@ class ProductCategoryMutation:
             return SimpleMutationPayload(success=True)
         except ApplicationError as e:
             return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+

@@ -4,6 +4,7 @@ from django.db import transaction
 
 from lrb.core.services.bulk_result import BulkActionResult
 from lrb.products.selectors.get_products_by_ids import get_products_by_ids
+from lrb.products.services.product_fields import delete_image_after_commit
 
 
 def bulk_delete_product(
@@ -23,6 +24,7 @@ def bulk_delete_product(
 
         try:
             with transaction.atomic():
+                delete_image_after_commit(product.image)
                 product.delete()
             result.add_success(item_id=pid)
         except Exception as e:

@@ -33,7 +33,7 @@ class SalesQuery:
         return MenuType(
             currency=currency.code, decimals=currency.decimals,
             items=[
-                MenuItemType(id=p.pk, name=p.name, price=p.price, portions_left=left)
+                MenuItemType(id=p.pk, name=p.name, price=p.price, portions_left=left, barcode=p.barcode, image_url=p.image.url if p.image else None)
                 for p, left in list_menu(company_id=ctx.user.company_id, branch_id=ctx.branch_id)
             ],
         )

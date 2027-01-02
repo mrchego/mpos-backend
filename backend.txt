@@ -1547,7 +1547,7 @@ OPERATIONS: Mapping[str, OperationRule] = {
             "bulkDeactivateProducts", "bulkDeactivateUsers", "bulkDeleteProduct",
             "bulkDeleteUsers", "bulkForcePasswordReset", "bulkLockUsers",
             "bulkRemoveRole", "bulkRestoreUsers", "bulkRevokeInvitations",
-            "bulkUnlockUsers",
+            "bulkUnlockUsers","importProducts",
         )
     },
 }
@@ -4424,11 +4424,13 @@ TENANT_APPS = [
     "lrb.staff.apps.StaffConfig",
     "lrb.branches.apps.BranchesConfig",
     "lrb.inventory.apps.InventoryConfig",
+    "lrb.stocktake.apps.StocktakeConfig",
     "lrb.transfers.apps.TransfersConfig",
     "lrb.recipes.apps.RecipesConfig",
     "lrb.purchasing.apps.PurchasingConfig",
     "lrb.sales.apps.SalesConfig",
     "lrb.accounting.apps.AccountingConfig",
+    "lrb.invoicing.apps.InvoicingConfig",
     "lrb.customers.apps.CustomersConfig",
     "lrb.reports.apps.ReportsConfig",
     "lrb.products.apps.ProductsConfig",
@@ -6633,6 +6635,8 @@ from lrb.reports.permissions import PERMISSION_REGISTRY as REPORTS_PERMISSIONS
 from lrb.communication.permissions import PERMISSION_REGISTRY as COMMUNICATION_PERMISSIONS
 from lrb.notifications.permissions import PERMISSION_REGISTRY as  NOTIFICATIONS_PERMISSIONS
 from lrb.transfers.permissions  import PERMISSION_REGISTRY as TRANSFERS_PERMISSIONS
+from lrb.stocktake.permissions import PERMISSION_REGISTRY as STOCKTAKE_PERMISSIONS
+from lrb.invoicing.permissions import PERMISSION_REGISTRY as INVOICING_PERMISSIONS
 PERMISSION_REGISTRY = [
     *PRODUCTS_PERMISSIONS,
     *POS_PERMISSIONS,
@@ -6645,7 +6649,9 @@ PERMISSION_REGISTRY = [
     *REPORTS_PERMISSIONS,
     *COMMUNICATION_PERMISSIONS,
     *NOTIFICATIONS_PERMISSIONS,
-    *TRANSFERS_PERMISSIONS
+    *TRANSFERS_PERMISSIONS,
+    *STOCKTAKE_PERMISSIONS,
+    *INVOICING_PERMISSIONS,
 ]
 
 
@@ -11710,12 +11716,21 @@ permissions.py -> PERMISSION_REGISTRY = [
     ("products.bulk_activate_products", "Can bulk activate products", "products"),
     ("products.bulk_deactivate_products", "Can bulk deactivate products", "products"),
     ("products.bulk_delete_product", "Can bulk delete products", "products"),
+    ("products.import_product", "Can import products from a file", "products"),
+    ("products.manage_category", "Can manage product categories", "products"),
 ]
 -> models.py -> from django.db import models
 
 from lrb.core.models.base import BaseModel
 from lrb.core.models.fields import MoneyField
 from django.db.models.functions import Lower
+from lrb.products.upload_paths import product_image_upload_path
+
+class TaxClass(models.TextChoices):
+    STANDARD = "standard", "Standard rated"
+    ZERO_RATED = "zero_rated", "Zero rated"
+    EXEMPT = "exempt", "Exempt"
+
 
 class Product(BaseModel):
     company = models.ForeignKey(
@@ -11733,6 +11748,9 @@ class Product(BaseModel):
     name = models.CharField(max_length=255)
     sku = models.CharField(max_length=100)
     price = MoneyField()
+    barcode = models.CharField(max_length=64, blank=True, default="")
+    tax_class = models.CharField(max_length=20, choices=TaxClass.choices, default=TaxClass.STANDARD)
+    image = models.ImageField(upload_to=product_image_upload_path, blank=True, null=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -11742,7 +11760,12 @@ class Product(BaseModel):
             # but only once inside a branch.
             models.UniqueConstraint(
                 fields=["branch", "sku"], name="unique_product_sku_per_branch"
-            )
+            ),
+            # Optional, so only non-empty barcodes have to be unique.
+            models.UniqueConstraint(
+                fields=["branch", "barcode"], condition=~models.Q(barcode=""),
+                name="unique_product_barcode_per_branch",
+            ),
         ]
         indexes = [models.Index(fields=["branch", "is_active"], name="product_branch_active_idx")]
 
@@ -11762,6 +11785,15 @@ class ProductCategory(BaseModel):
 
     def __str__(self):
         return self.name
+-> upload_paths.py ->  import os
+import uuid
+
+
+def product_image_upload_path(instance, filename):
+    ext = os.path.splitext(filename)[1].lower()
+    # Random name: never trust the client's filename, and a new URL busts browser caches.
+    return os.path.join("companies", str(instance.company_id), "products", f"{uuid.uuid4().hex}{ext}")
+-> 
 
 -> apps.py -> from django.apps import AppConfig
 from django.utils.translation import gettext_lazy as _
@@ -11897,7 +11929,7 @@ def list_products(
         qs = qs.filter(is_active=is_active)
 
     if search:
-        qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search))
+        qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search) | Q(barcode__icontains=search))
 
     qs = apply_date_range(
         qs,
@@ -11923,10 +11955,11 @@ def search_products(
     branch_id = require_branch_id(branch_id)
     qs = Product.objects.select_related("category").filter(company_id=company_id, branch_id=branch_id)
     if query:
-        qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query))
+        qs = qs.filter(Q(name__icontains=query) | Q(sku__icontains=query) | Q(barcode__icontains=query))
     if is_active is not None:
         qs = qs.filter(is_active=is_active)
     return qs.order_by("name")
+
  -> services ->assign_category.py -> from typing import Iterable, Optional
 
 from django.db import transaction
@@ -12117,12 +12150,13 @@ def bulk_deactivate_product(
 
     return result
 
--> bulk_delete_product.py -> from typing import Iterable
+-> bulk_delete_product.py ->from typing import Iterable
 
 from django.db import transaction
 
 from lrb.core.services.bulk_result import BulkActionResult
 from lrb.products.selectors.get_products_by_ids import get_products_by_ids
+from lrb.products.services.product_fields import delete_image_after_commit
 
 
 def bulk_delete_product(
@@ -12142,6 +12176,7 @@ def bulk_delete_product(
 
         try:
             with transaction.atomic():
+                delete_image_after_commit(product.image)
                 product.delete()
             result.add_success(item_id=pid)
         except Exception as e:
@@ -12151,6 +12186,7 @@ def bulk_delete_product(
         result.add_failure(item_id=missing, reason="Product not found in this branch")
 
     return result
+
  -> convert_product_prices.py -> from django.db.models import DecimalField, F, Value
 from django.db.models.functions import Now, Round
 
@@ -12171,16 +12207,18 @@ def convert_product_prices(*, company, rate, to_currency) -> int:
 from lrb.branches.selectors.require_branch import require_branch_id
 from lrb.core.exceptions import (
     AppValidationError,
-    BusinessRuleViolationError,
-    ErrorCode,
 )
 from lrb.core.money.amounts import validate_money_amount
 from lrb.core.money.company import get_company_currency
 from lrb.products.models import Product
+from lrb.products.services.product_fields import clean_barcode, clean_image, clean_tax_class
+from lrb.products.services.unique_errors import raise_unique_violation
 
 
 @transaction.atomic
-def create_product(*, company, branch, name, sku, price, is_active=True):
+def create_product(
+    *, company, branch, name, sku, price, is_active=True, barcode="", tax_class=None, image=None
+):
     require_branch_id(getattr(branch, "pk", None))
     if str(branch.company_id) != str(company.pk) or not branch.is_active:
         raise AppValidationError(message="Choose an active branch of this company.", field="branch")
@@ -12195,6 +12233,11 @@ def create_product(*, company, branch, name, sku, price, is_active=True):
     if not sku:
         raise AppValidationError(message="SKU is required.", field="sku")
 
+    barcode = clean_barcode(barcode)
+    tax_class = clean_tax_class(tax_class)
+    if image is not None:
+        image = clean_image(image)
+
     currency = get_company_currency(company_id=company.pk, lock=True).code
     price = validate_money_amount(amount=price, currency=currency, field="price")
 
@@ -12206,14 +12249,13 @@ def create_product(*, company, branch, name, sku, price, is_active=True):
             sku=sku,
             price=price,
             is_active=is_active,
+            barcode=barcode,
+            tax_class=tax_class,
+            image=image,
         )
     except IntegrityError as e:
-        if "unique_product_sku_per_branch" in str(e):
-            raise BusinessRuleViolationError(
-                message="A product with this SKU already exists in this branch.",
-                code=ErrorCode.BUSINESS_RULE,
-            )
-        raise
+        raise_unique_violation(e)
+
 
 
 -> deactivate_product.py -> from django.db import transaction
@@ -12240,6 +12282,7 @@ def deactivate_product(*, product_id: str, company_id: str, branch_id: str):
 
 from lrb.core.exceptions import ApplicationError, ErrorCode
 from lrb.products.selectors.get_product import get_product
+from lrb.products.services.product_fields import delete_image_after_commit
 
 
 @transaction.atomic
@@ -12251,25 +12294,289 @@ def delete_product(*, product_id: str, company_id: str, branch_id: str) -> bool:
         raise ApplicationError(
             message="Product not found.", code=ErrorCode.VALIDATION_ERROR
         )
+    delete_image_after_commit(product.image)
     product.delete()
     return True
+-> import_product.py -> """Bulk create and update from CSV. All or nothing: one bad row and nothing is written."""
+from dataclasses import dataclass, field
 
+from django.db import IntegrityError, transaction
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.exceptions import ApplicationError, AppValidationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.core.money.company import get_company_currency
+from lrb.products.models import Product, ProductCategory
+from lrb.products.services.category_name import clean_category_name
+from lrb.products.services.parse_product_csv import parse_product_csv
+from lrb.products.services.product_fields import clean_barcode, clean_tax_class
+from lrb.products.services.unique_errors import raise_unique_violation
+
+
+@dataclass
+class ImportResult:
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    applied: bool = False
+    new_categories: list = field(default_factory=list)
+    row_errors: list = field(default_factory=list)  # [(line, message)]
+
+
+def _clean_row(row: dict, *, existing, currency: str) -> dict:
+    """Only the values to write. A blank cell on an existing product means "keep it"."""
+    values = {}
+    name = " ".join(row["name"].split())
+    if name or existing is None:
+        if not 2 <= len(name) <= 255:
+            raise AppValidationError(message="Name must be 2 to 255 characters.", field="name")
+        values["name"] = name
+    price = row["price"].replace(",", "")
+    if price or existing is None:
+        if not price:
+            raise AppValidationError(message="Price is required for a new product.", field="price")
+        values["price"] = validate_money_amount(amount=price, currency=currency, field="price")
+    if row["barcode"]:
+        if "E+" in row["barcode"].upper():
+            raise AppValidationError(
+                message="Excel shortened this barcode. Format the column as Text and re-enter it.",
+                field="barcode",
+            )
+        values["barcode"] = clean_barcode(row["barcode"])
+    if row["tax_class"] or existing is None:
+        values["tax_class"] = clean_tax_class(row["tax_class"])
+    return values
+
+
+@transaction.atomic
+def import_products(
+    *, company, branch, file, dry_run: bool, update_existing: bool,
+    can_change: bool, can_manage_category: bool,
+) -> ImportResult:
+    branch_id = require_branch_id(getattr(branch, "pk", None))
+    if str(branch.company_id) != str(company.pk) or not branch.is_active:
+        raise AppValidationError(message="Choose an active branch of this company.", field="branch")
+    if update_existing and not can_change:
+        raise AppValidationError(message="You cannot update existing products.", field="update_existing")
+
+    rows = parse_product_csv(file=file)
+    currency = get_company_currency(company_id=company.pk, lock=True).code
+    scope = {"company_id": company.pk, "branch_id": branch_id}
+
+    qs = Product.objects.filter(**scope)
+    if not dry_run:
+        qs = qs.select_for_update().order_by("pk")
+    by_sku = {p.sku: p for p in qs}
+    barcode_owner = {p.barcode: p.sku for p in by_sku.values() if p.barcode}
+    categories = {c.name.lower(): c for c in ProductCategory.objects.filter(**scope)}
+
+    result = ImportResult()
+    seen_skus: set[str] = set()
+    plan = []  # (existing | None, sku, values, category key | None)
+    new_categories: dict[str, str] = {}
+
+    for line, row in rows:
+        try:
+            sku = row["sku"]
+            if not sku or len(sku) > 100:
+                raise AppValidationError(message="SKU must be 1 to 100 characters.", field="sku")
+            if sku in seen_skus:
+                raise AppValidationError(message=f"SKU {sku} is in the file twice.", field="sku")
+            seen_skus.add(sku)
+
+            existing = by_sku.get(sku)
+            if existing is not None and not update_existing:
+                result.skipped += 1
+                continue
+            values = _clean_row(row, existing=existing, currency=currency)
+
+            barcode = values.get("barcode")
+            if barcode and barcode_owner.setdefault(barcode, sku) != sku:
+                raise AppValidationError(
+                    message=f"Barcode {barcode} belongs to SKU {barcode_owner[barcode]}.", field="barcode"
+                )
+
+            key = None
+            if row["category"]:
+                category_name = clean_category_name(name=row["category"])
+                key = category_name.lower()
+                if key not in categories:
+                    if not can_manage_category:
+                        raise AppValidationError(
+                            message=f"Category {category_name} does not exist and you cannot create it.",
+                            field="category",
+                        )
+                    new_categories.setdefault(key, category_name)
+            plan.append((existing, sku, values, key))
+        except ApplicationError as e:
+            result.row_errors.append((line, e.message))
+
+    result.created = sum(1 for p in plan if p[0] is None)
+    result.updated = len(plan) - result.created
+    result.new_categories = sorted(new_categories.values())
+    if dry_run or result.row_errors:
+        return result
+
+    try:
+        for key, name in new_categories.items():
+            categories[key] = ProductCategory.objects.create(company=company, branch=branch, name=name)
+        for existing, sku, values, key in plan:
+            if key:
+                values["category"] = categories[key]
+            if existing is None:
+                Product.objects.create(company=company, branch=branch, sku=sku, **values)
+            elif values:
+                for attr, value in values.items():
+                    setattr(existing, attr, value)
+                existing.save(update_fields=[*values, "updated_at"])
+    except IntegrityError as e:
+        raise_unique_violation(e)  # someone else wrote the same SKU/barcode meanwhile
+    result.applied = True
+    return result
+-> parse_product_csv.py -> """Bytes of a CSV file -> [(line number, {column: text})]. No database access."""
+import csv
+import io
+
+from lrb.core.exceptions import AppValidationError
+
+COLUMNS = ("name", "sku", "price", "barcode", "tax_class", "category")
+MAX_BYTES = 1024 * 1024
+MAX_ROWS = 1000
+
+
+def _bad(message: str):
+    raise AppValidationError(message=message, field="file")
+
+
+def parse_product_csv(*, file) -> list[tuple[int, dict]]:
+    if not file.name.lower().endswith(".csv"):
+        _bad("Upload a .csv file. In Excel choose Save As, then CSV UTF-8.")
+    if file.size > MAX_BYTES:
+        _bad("The file must be 1 MB or smaller.")
+    file.seek(0)
+    try:
+        text = file.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        _bad("Save the file as CSV UTF-8 and upload it again.")
+
+    first = text.split("\n", 1)[0]
+    delimiter = ";" if ";" in first and "," not in first else ","
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    try:
+        header = [h.strip().lower().replace(" ", "_") for h in next(reader, [])]
+        if not {"name", "sku", "price"} <= set(header):
+            _bad("The first row must have the columns name, sku and price.")
+        if len(header) != len(set(header)):
+            _bad("A column appears twice in the first row.")
+        rows = []
+        for cells in reader:
+            if not any(c.strip() for c in cells):
+                continue
+            row = dict(zip(header, (c.strip() for c in cells)))
+            rows.append((reader.line_num, {c: row.get(c, "") for c in COLUMNS}))
+            if len(rows) > MAX_ROWS:
+                _bad(f"Import at most {MAX_ROWS} products at a time.")
+    except csv.Error:
+        _bad("The file could not be read as CSV.")
+    if not rows:
+        _bad("The file has no product rows.")
+    return rows
+-> product_fields.py -> """One definition of a valid barcode, tax class and image, shared by create, update and import."""
+import re
+
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from PIL import Image
+
+from lrb.core.exceptions import AppValidationError
+from lrb.core.validators.image import validate_image_extension, validate_image_size
+from lrb.products.models import TaxClass
+
+_BARCODE = re.compile(r"[A-Za-z0-9-]{4,64}")
+MAX_IMAGE_PIXELS = 25_000_000
+
+
+def clean_barcode(value) -> str:
+    barcode = (value or "").strip()
+    if barcode and not _BARCODE.fullmatch(barcode):
+        raise AppValidationError(
+            message="A barcode is 4 to 64 letters, digits or hyphens.", field="barcode"
+        )
+    return barcode
+
+
+def clean_tax_class(value) -> str:
+    tax_class = (value or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if not tax_class:
+        return TaxClass.STANDARD
+    if tax_class not in TaxClass.values:
+        raise AppValidationError(
+            message=f"Tax class must be one of: {', '.join(TaxClass.values)}.", field="tax_class"
+        )
+    return tax_class
+
+
+def clean_image(image):
+    """Check size, extension and that the bytes really are a picture."""
+    try:
+        validate_image_size(image)
+        validate_image_extension(image.name)
+    except ValidationError as e:
+        raise AppValidationError(message=e.messages[0], field="image")
+    try:
+        with Image.open(image) as picture:
+            if picture.format not in {"JPEG", "PNG", "WEBP"} or picture.width * picture.height > MAX_IMAGE_PIXELS:
+                raise ValueError
+            picture.verify()
+    except Exception:
+        raise AppValidationError(message="That file is not a usable picture.", field="image")
+    image.seek(0)
+    return image
+
+
+def delete_image_after_commit(image) -> None:
+    """Remove the file only once the database change is durable. A rollback keeps the file."""
+    if not image:
+        return
+    storage, name = image.storage, image.name
+    transaction.on_commit(lambda: storage.delete(name), robust=True)
+-> unique_errors.py -> from lrb.core.exceptions import BusinessRuleViolationError, ErrorCode
+
+_MESSAGES = {
+    "unique_product_sku_per_branch": "A product with this SKU already exists in this branch.",
+    "unique_product_barcode_per_branch": "A product with this barcode already exists in this branch.",
+}
+
+
+def raise_unique_violation(error) -> None:
+    """Turn a known constraint into a friendly error; re-raise anything else."""
+    for constraint, message in _MESSAGES.items():
+        if constraint in str(error):
+            raise BusinessRuleViolationError(message=message, code=ErrorCode.BUSINESS_RULE)
+    raise error
 -> update_product.py -> from django.db import IntegrityError, transaction
 
 from lrb.core.exceptions import (
     AppValidationError,
     ApplicationError,
-    BusinessRuleViolationError,
     ErrorCode,
 )
 from lrb.core.money.amounts import validate_money_amount
 from lrb.core.money.company import get_company_currency
 from lrb.products.selectors.get_product import get_product
+from lrb.products.services.product_fields import (
+    clean_barcode,
+    clean_image,
+    clean_tax_class,
+    delete_image_after_commit,
+)
+from lrb.products.services.unique_errors import raise_unique_violation
 
 
 @transaction.atomic
 def update_product(
-    *, product_id, company_id, branch_id, name=None, sku=None, price=None, is_active=None
+    *, product_id, company_id, branch_id, name=None, sku=None, price=None, is_active=None,
+    barcode=None, tax_class=None, image=None, remove_image=False,
 ):
     # 1. Lock company settings first and get its currency.
     currency = get_company_currency(company_id=company_id, lock=True).code
@@ -12318,16 +12625,22 @@ def update_product(
     if is_active is not None:
         product.is_active = is_active
 
-    # 7. Save changes.
+    # 7. Barcode ("" clears it), tax class and picture.
+    if barcode is not None:
+        product.barcode = clean_barcode(barcode)
+    if tax_class is not None:
+        product.tax_class = clean_tax_class(tax_class)
+    if image is not None:
+        image = clean_image(image)
+    if image is not None or remove_image:
+        delete_image_after_commit(product.image)
+        product.image = image
+
+    # 8. Save changes.
     try:
         product.save()
     except IntegrityError as e:
-        if "unique_product_sku_per_branch" in str(e):
-            raise BusinessRuleViolationError(
-                message="A product with this SKU already exists in this branch.",
-                code=ErrorCode.BUSINESS_RULE,
-            )
-        raise
+        raise_unique_violation(e)
 
     return product
 
@@ -12336,6 +12649,7 @@ def update_product(
 import strawberry
 import strawberry_django
 from strawberry import auto
+from lrb.accounts.graphql.types import ImageType
 from lrb.products.models import Product
 
 
@@ -12345,9 +12659,15 @@ class ProductType:
     name: auto
     sku: auto
     price: auto
+    barcode: auto
+    tax_class: auto
     is_active: auto
     created_at: auto
     updated_at: auto
+
+    @strawberry_django.field
+    def image(self) -> Optional[ImageType]:
+        return ImageType(url=self.image.url, name=self.image.name) if self.image else None
 
     @strawberry_django.field
     def category_id(self) -> Optional[strawberry.ID]:
@@ -12367,10 +12687,17 @@ class ProductCategoryType:
     id: strawberry.ID
     name: str
     product_count: int = 0
+
+@strawberry.type
+class ImportRowError:
+    line: int
+    message: str
+
 -> inputs.py -> from decimal import Decimal
 from typing import List, Optional
 
 import strawberry
+from strawberry.file_uploads import Upload
 
 
 @strawberry.input
@@ -12379,6 +12706,9 @@ class CreateProductInput:
     sku:str
     price: Decimal
     is_active: bool = True
+    barcode: str = ""
+    tax_class: str = "standard"
+    image: Optional[Upload] = None
 
 
 @strawberry.input
@@ -12388,6 +12718,10 @@ class UpdateProductInput:
     sku: Optional[str] = None
     price: Optional[Decimal] = None
     is_active: Optional[bool] = None
+    barcode: Optional[str] = None
+    tax_class: Optional[str] = None
+    image: Optional[Upload] = None
+    remove_image: bool = False
 
 @strawberry.input
 class DeleteProductInput:
@@ -12425,13 +12759,20 @@ class ProductCategoryIdInput:
 @strawberry.input
 class AssignProductCategoryInput:
     product_ids: List[strawberry.ID]
-    category_id: Optional[strawberry.ID] = None -> payloads.py ->from typing import List, Optional
+    category_id: Optional[strawberry.ID] = None
+
+@strawberry.input
+class ImportProductsInput:
+    file: Upload
+    dry_run: bool = True  # preview unless the client explicitly asks to write
+    update_existing: bool = False
+-> payloads.py ->from typing import List, Optional
 
 import strawberry
 
 from lrb.core.graphql.errors import MutationError
 from lrb.core.graphql.payloads import BulkActionFailure, BulkActionPayload
-from lrb.products.graphql.types import ProductCategoryType, ProductType
+from lrb.products.graphql.types import ImportRowError, ProductCategoryType, ProductType
 
 
 @strawberry.type
@@ -12447,7 +12788,20 @@ class ProductCategoryMutationPayload:
     errors: Optional[List[MutationError]] = None
     
 ProductBulkActionFailure = BulkActionFailure
-BulkProductActionPayload = BulkActionPayload -> queries.py ->from typing import List, Optional
+BulkProductActionPayload = BulkActionPayload
+
+
+@strawberry.type
+class ImportProductsPayload:
+    success: bool
+    applied: bool = False
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    new_categories: List[str] = strawberry.field(default_factory=list)
+    row_errors: List[ImportRowError] = strawberry.field(default_factory=list)
+    errors: Optional[List[MutationError]] = None
+ -> queries.py ->from typing import List, Optional
 
 import strawberry
 
@@ -12526,12 +12880,14 @@ from lrb.products.graphql.inputs import (
     CreateProductInput,
     DeactivateProductInput,
     DeleteProductInput,
+    ImportProductsInput,
     ProductCategoryIdInput,
     UpdateProductCategoryInput,
     UpdateProductInput,
 )
 from lrb.products.graphql.payloads import (
     BulkProductActionPayload,
+    ImportProductsPayload,
     ProductCategoryMutationPayload,
     ProductMutationPayload,
 )
@@ -12557,6 +12913,10 @@ from lrb.products.services.create_category import create_category
 from lrb.products.services.update_category import update_category
 from lrb.products.services.delete_category import delete_category
 from lrb.products.services.assign_category import assign_category
+from lrb.products.services.import_products import import_products as import_products_action
+from lrb.products.graphql.types import ImportRowError
+from lrb.authorization.selectors.user_has_permission import user_has_permission
+
 def _scope(info):
     """(user, branch). The branch is validated server-side against the user's access."""
     current = get_current_user_or_raise(info)
@@ -12579,6 +12939,9 @@ class ProductMutation:
                 sku=input.sku,
                 price=input.price,
                 is_active=input.is_active,
+                barcode=input.barcode,
+                tax_class=input.tax_class,
+                image=input.image,
             )
             return ProductMutationPayload(success=True, product=product)
         except ApplicationError as e:
@@ -12601,12 +12964,44 @@ class ProductMutation:
                 sku=input.sku,
                 price=input.price,
                 is_active=input.is_active,
+                barcode=input.barcode,
+                tax_class=input.tax_class,
+                image=input.image,
+                remove_image=input.remove_image,
             )
             return ProductMutationPayload(success=True, product=product)
         except ApplicationError as e:
             return ProductMutationPayload(
                 success=False, errors=[format_application_error(e)]
             )
+
+    @strawberry.mutation
+    @require_permission("products.import_product")
+    def import_products(
+        self, info: strawberry.Info, input: ImportProductsInput
+    ) -> ImportProductsPayload:
+        current, branch = _scope(info)
+        try:
+            result = import_products_action(
+                company=current.company,
+                branch=branch,
+                file=input.file,
+                dry_run=input.dry_run,
+                update_existing=input.update_existing,
+                can_change=user_has_permission(user=current, codename="products.change_product"),
+                can_manage_category=user_has_permission(user=current, codename="products.manage_category"),
+            )
+        except ApplicationError as e:
+            return ImportProductsPayload(success=False, errors=[format_application_error(e)])
+        return ImportProductsPayload(
+            success=not result.row_errors,
+            applied=result.applied,
+            created=result.created,
+            updated=result.updated,
+            skipped=result.skipped,
+            new_categories=result.new_categories,
+            row_errors=[ImportRowError(line=n, message=m) for n, m in result.row_errors],
+        )
 
     @strawberry.mutation
     @require_permission("products.delete_product")
@@ -12759,6 +13154,9 @@ class ProductCategoryMutation:
             return SimpleMutationPayload(success=True)
         except ApplicationError as e:
             return SimpleMutationPayload(success=False, errors=[format_application_error(e)])
+
+
+
 
 
 --------------------------------------------------------------------------------------------
@@ -13070,6 +13468,8 @@ from lrb.sales.graphql.queries import SalesQuery
 from lrb.sales.graphql.mutations import SalesMutation
 from lrb.customers.graphql.queries import CustomerQuery
 from lrb.customers.graphql.mutations import CustomerMutation
+from lrb.invoicing.graphql.mutations import InvoicingMutation
+from lrb.invoicing.graphql.query import InvoicingQuery
 from lrb.staff.graphql.mutations import StaffMutation
 from lrb.staff.graphql.queries import StaffQuery
 from lrb.core.graphql.clock import TimeQuery
@@ -13077,6 +13477,10 @@ from lrb.core.ratelimit.graphql import RateLimitExtension
 from lrb.core.graphql.phone import PhoneQuery
 from lrb.pos.graphql.queries import PosQuery
 from lrb.pos.graphql.mutations import PosMutation
+from lrb.stocktake.graphql.mutations import StockTakeMutation
+from lrb.stocktake.graphql.query import StockTakeQuery
+from lrb.transfers.graphql.mutations import TransferMutation
+from lrb.transfers.graphql.queries import TransferQuery
 
 
 
@@ -13090,6 +13494,8 @@ class Query(
     StaffQuery,
     BranchQuery,
     InventoryQuery,
+    TransferQuery,
+    StockTakeQuery,
     RecipeQuery,
     PurchasingQuery,
     SalesQuery,
@@ -13097,6 +13503,7 @@ class Query(
     ProductQuery,
     ProductCategoryQuery,
     CustomerQuery,
+    InvoicingQuery,
     ReportQuery,
     CommunicationQuery,
     NotificationQuery,
@@ -13116,6 +13523,8 @@ class Mutation(
     StaffMutation,
     BranchMutation,
     InventoryMutation,
+    TransferMutation,
+    StockTakeMutation,
     PurchasingMutation,
     RecipeMutation,
     SalesMutation,
@@ -13125,6 +13534,7 @@ class Mutation(
     ProductCategoryMutation,
     NotificationMutation,
     CustomerMutation,
+    InvoicingMutation,
     PosMutation,
 ):
     pass
@@ -18130,6 +18540,8 @@ class MenuItemType:
     name: str
     price: Decimal
     portions_left: Optional[int]
+    barcode: str = ""
+    image_url: Optional[str] = None
 
 
 @strawberry.type
@@ -18306,7 +18718,8 @@ class SalesQuery:
         return MenuType(
             currency=currency.code, decimals=currency.decimals,
             items=[
-                MenuItemType(id=p.pk, name=p.name, price=p.price, portions_left=left)
+                MenuItemType(id=p.pk, name=p.name, price=p.price, portions_left=left,
+                                     barcode=p.barcode, image_url=p.image.url if p.image else None)
                 for p, left in list_menu(company_id=ctx.user.company_id, branch_id=ctx.branch_id)
             ],
         )
@@ -19475,7 +19888,12 @@ def get_profit_loss(*, company_id, branch_id, date_range=None) -> dict:
     gross = revenue - cogs - wastage
     return {"revenue": revenue, "cogs": cogs, "wastage": wastage, "gross_profit": gross,
             "expenses": spent, "net_profit": gross - spent, "by_category": by_category}
- -> list_expenses.py -> from django.db.models import Sum
+ ->get_profit_loss.py -> from lrb.invoicing.selectors.get_invoiced_revenue import get_invoiced_revenue
+
+# replace the "revenue, cogs, wastage = ..." line with:
+    invoiced = get_invoiced_revenue(company_id=company_id, branch_id=branch_id, date_range=date_range)
+    revenue = (sold["revenue"] or zero) + invoiced
+    cogs, wastage = sold["cogs"] or zero, kitchen + spoiled ->list_expenses.py -> from django.db.models import Sum
 
 from lrb.accounting.models import CostCenter, Expense, RecurringExpense
 from lrb.branches.selectors.require_branch import require_branch_id
@@ -21083,4 +21501,1327 @@ class TransferMutation:
             return StockTransferMutationPayload(success=True)
         except ApplicationError as e:
             return StockTransferMutationPayload(success=False, errors=[format_application_error(e)])
-->
+--------------------------------------------------------------------------------------------
+
+STOCKTAKE APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import QuantityField, UnitCostField
+
+
+class StockTakeStatus(models.TextChoices):
+    DRAFT = "draft", "Counting"
+    POSTED = "posted", "Posted"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+class StockTake(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="stock_takes")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="stock_takes")
+    status = models.CharField(max_length=20, choices=StockTakeStatus.choices, default=StockTakeStatus.DRAFT)
+    note = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    posted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    posted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            # Two open counts of one branch would correct the same loss twice.
+            models.UniqueConstraint(
+                fields=["branch"], condition=Q(status="draft"), name="one_draft_stock_take_per_branch"
+            )
+        ]
+
+
+class StockTakeLine(BaseModel):
+    stock_take = models.ForeignKey(StockTake, on_delete=models.CASCADE, related_name="lines")
+    material = models.ForeignKey("inventory.RawMaterial", on_delete=models.PROTECT, related_name="+")
+    # All three stay empty until someone counts the item.
+    counted_quantity = QuantityField(null=True, blank=True)
+    expected_quantity = QuantityField(null=True, blank=True)  # system stock WHEN it was counted
+    counted_at = models.DateTimeField(null=True, blank=True)
+    unit_cost = UnitCostField(default=0)  # frozen when posted
+
+    class Meta:
+        ordering = ["material__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["stock_take", "material"], name="unique_stock_take_material")
+        ]
+
+    @property
+    def variance(self):
+        if self.counted_quantity is None or self.expected_quantity is None:
+            return None
+        return self.counted_quantity - self.expected_quantity
+-> permissions.py -> # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("stocktake.view_stocktake", "Can view stock takes", "inventory"),
+    ("stocktake.add_stocktake", "Can start a stock take and enter counts", "inventory"),
+    ("stocktake.post_stocktake", "Can see variances, post and cancel stock takes", "inventory"),
+]
+-> apps.py -> from django.apps import AppConfig
+
+
+class StocktakeConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.stocktake"
+    label = "stocktake"
+
+    def ready(self):
+        from lrb.core.money.usage import register_money_usage
+        from lrb.stocktake.models import StockTakeLine
+        from lrb.stocktake.services.convert_stock_take_costs import convert_stock_take_costs
+
+        register_money_usage(
+            name="stocktake.line_costs",
+            has_data=lambda company: StockTakeLine.objects.filter(
+                stock_take__company=company, unit_cost__gt=0
+            ).exists(),
+            convert=convert_stock_take_costs,
+        )
+-> admin.py -> from django.contrib import admin
+
+from lrb.core.admin import BaseModelAdmin
+from lrb.stocktake.models import StockTake
+
+
+@admin.register(StockTake)
+class StockTakeAdmin(BaseModelAdmin):
+    list_display = ["id", "branch", "status", "created_at", "posted_at"]
+
+    # Read-only: a posted count already moved stock.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+-> selectors -> get_stock_take.py -> from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.stocktake.models import StockTake
+
+
+def get_stock_take(*, stock_take_id: str, company_id: str, branch_id: str, for_update: bool = False):
+    qs = StockTake.objects.filter(
+        pk=stock_take_id,
+        company_id=require_company_id(company_id),
+        branch_id=require_branch_id(branch_id),
+    )
+    if for_update:
+        qs = qs.select_for_update()
+    return qs.first()
+-> list_stock_take_lines.py-> from lrb.stocktake.models import StockTake
+
+
+def list_stock_take_lines(*, stock_take: StockTake):
+    """The take must already be scoped to the caller's company and branch."""
+    return stock_take.lines.select_related("material__stock_item").order_by("material__name")
+ -> list_stock_takes.py -> from django.db.models import Count, Q
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.pagination import paginate_queryset
+from lrb.core.tenancy import require_company_id
+from lrb.stocktake.models import StockTake
+
+
+def list_stock_takes(*, company_id: str, branch_id: str, limit=None, offset: int = 0):
+    """Returns (items, total_count)."""
+    qs = (
+        StockTake.objects.filter(
+            company_id=require_company_id(company_id), branch_id=require_branch_id(branch_id)
+        )
+        .annotate(
+            line_count=Count("lines"),
+            counted_count=Count("lines", filter=Q(lines__counted_quantity__isnull=False)),
+        )
+        .order_by("-created_at")
+    )
+    return paginate_queryset(qs, limit=limit, offset=offset)
+->services -> cancel_stock_take.py -> from django.db import transaction
+
+from lrb.stocktake.models import StockTakeStatus
+from lrb.stocktake.services.require_draft import require_draft
+
+
+@transaction.atomic
+def cancel_stock_take(*, stock_take_id: str, company_id: str, branch_id: str):
+    stock_take = require_draft(stock_take_id=stock_take_id, company_id=company_id, branch_id=branch_id)
+    stock_take.status = StockTakeStatus.CANCELLED
+    stock_take.save(update_fields=["status", "updated_at"])
+    return stock_take
+-> convert_stock_take_costs.py -> from django.db import transaction
+from django.db.models import DecimalField, F, Value
+from django.db.models.functions import Now, Round
+
+from lrb.core.quantity import UNIT_COST_PLACES
+from lrb.stocktake.models import StockTakeLine
+
+
+@transaction.atomic
+def convert_stock_take_costs(*, company, rate, to_currency) -> int:
+    factor = Value(rate, output_field=DecimalField(max_digits=30, decimal_places=12))
+    return StockTakeLine.objects.filter(stock_take__company=company).update(
+        unit_cost=Round(F("unit_cost") * factor, UNIT_COST_PLACES), updated_at=Now()
+    )
+-> post_stock_take.py -> from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.inventory.models import MovementType, StockItem
+from lrb.inventory.services.post_stock_movement import post_stock_movement
+from lrb.stocktake.models import StockTakeStatus
+from lrb.stocktake.services.require_draft import require_draft
+
+
+@transaction.atomic
+def post_stock_take(*, stock_take_id: str, company_id: str, branch_id: str, user=None):
+    """Turn every variance into a ledger movement. All lines post or none do.
+
+    The VARIANCE is applied, not the counted figure: on hand is overwritten by nothing.
+    Uncounted items are left alone.
+    """
+    stock_take = require_draft(stock_take_id=stock_take_id, company_id=company_id, branch_id=branch_id)
+    lines = list(
+        stock_take.lines.filter(counted_quantity__isnull=False).select_related("material")
+    )
+    if not lines:
+        raise BusinessRuleViolationError(message="Count at least one item before posting.")
+
+    # Lock every row in one fixed order, so this cannot deadlock with sales or transfers.
+    items = {
+        item.pk: item
+        for item in StockItem.objects.select_for_update()
+        .filter(pk__in=[line.material.stock_item_id for line in lines])
+        .order_by("pk")
+    }
+
+    for line in lines:
+        variance = line.variance
+        line.unit_cost = items[line.material.stock_item_id].average_cost
+        if variance:
+            try:
+                movement = post_stock_movement(
+                    company_id=company_id,
+                    branch_id=branch_id,
+                    stock_item_id=str(line.material.stock_item_id),
+                    movement_type=MovementType.ADDITION if variance > 0 else MovementType.SUBTRACTION,
+                    quantity=abs(variance),
+                    reference_type="stock_take",
+                    reference_id=stock_take.pk,
+                    note=f"Stock take: {stock_take.note}" if stock_take.note else "Stock take",
+                    user=user,
+                )
+            except BusinessRuleViolationError as e:
+                raise BusinessRuleViolationError(
+                    message=f"{line.material.name}: {e.message} Count it again."
+                )
+            line.unit_cost = movement.unit_cost
+        line.save(update_fields=["unit_cost", "updated_at"])
+
+    stock_take.status = StockTakeStatus.POSTED
+    stock_take.posted_by = user
+    stock_take.posted_at = timezone.now()
+    stock_take.save(update_fields=["status", "posted_by", "posted_at", "updated_at"])
+    return stock_take
+ -> require_draft.py ->  from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.stocktake.models import StockTakeStatus
+from lrb.stocktake.selectors.get_stock_take import get_stock_take
+
+
+def require_draft(*, stock_take_id: str, company_id: str, branch_id: str):
+    """Lock the take and confirm it is still open. Call inside a transaction."""
+    stock_take = get_stock_take(
+        stock_take_id=stock_take_id, company_id=company_id, branch_id=branch_id, for_update=True
+    )
+    if stock_take is None:
+        raise AppValidationError(message="Stock take not found.", field="stock_take_id")
+    if stock_take.status != StockTakeStatus.DRAFT:
+        raise BusinessRuleViolationError(message="This stock take is already closed.")
+    return stock_take
+-> save_counts.py -> from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.exceptions import AppValidationError
+from lrb.core.quantity import validate_quantity
+from lrb.inventory.models import StockItem
+from lrb.stocktake.services.require_draft import require_draft
+
+
+@transaction.atomic
+def save_counts(*, stock_take_id: str, company_id: str, branch_id: str, counts: list):
+    """`counts` is a list of (line_id, counted or None). None clears a count.
+
+    The system quantity is captured at the moment of counting, so sales made between
+    counting and posting are not mistaken for losses.
+    """
+    stock_take = require_draft(stock_take_id=stock_take_id, company_id=company_id, branch_id=branch_id)
+    lines = {str(line.pk): line for line in stock_take.lines.select_related("material")}
+
+    ids = [str(line_id) for line_id, _ in counts]
+    if len(ids) != len(set(ids)) or not set(ids) <= set(lines):
+        raise AppValidationError(message="Refresh the page and try again.", field="counts")
+
+    item_ids = [lines[i].material.stock_item_id for i in ids]
+    on_hand = dict(
+        StockItem.objects.select_for_update()
+        .filter(pk__in=item_ids)
+        .order_by("pk")
+        .values_list("pk", "quantity_on_hand")
+    )
+
+    now = timezone.now()
+    for line_id, counted in counts:
+        line = lines[str(line_id)]
+        if counted is None:
+            line.counted_quantity = line.expected_quantity = line.counted_at = None
+        else:
+            line.counted_quantity = validate_quantity(value=counted, allow_zero=True)
+            line.expected_quantity = on_hand[line.material.stock_item_id]
+            line.counted_at = now
+        line.save(update_fields=["counted_quantity", "expected_quantity", "counted_at", "updated_at"])
+    return stock_take
+ -> start_stock_take.py -> graphql -> types.py -> from datetime import datetime
+from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.type
+class StockTakeSummaryType:
+    id: strawberry.ID
+    status: str
+    note: str
+    created_at: datetime
+    line_count: int
+    counted_count: int
+
+
+@strawberry.type
+class StockTakePageType:
+    items: List[StockTakeSummaryType]
+    total_count: int
+
+
+@strawberry.type
+class StockTakeLineType:
+    id: strawberry.ID
+    name: str
+    code: str
+    unit: str
+    counted_quantity: Optional[Decimal]
+    # Null without stocktake.post_stocktake: the person counting should not see the answer.
+    expected_quantity: Optional[Decimal]
+    variance: Optional[Decimal]
+    variance_value: Optional[Decimal]
+
+
+@strawberry.type
+class StockTakeType:
+    id: strawberry.ID
+    status: str
+    note: str
+    created_at: datetime
+    posted_at: Optional[datetime]
+    lines: List[StockTakeLineType]
+-> inputs.py ->  from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+
+@strawberry.input
+class StartStockTakeInput:
+    note: str = ""
+
+
+@strawberry.input
+class StockCountInput:
+    line_id: strawberry.ID
+    counted_quantity: Optional[Decimal] = None
+
+
+@strawberry.input
+class SaveStockCountsInput:
+    stock_take_id: strawberry.ID
+    counts: List[StockCountInput]
+
+
+@strawberry.input
+class StockTakeIdInput:
+    stock_take_id: strawberry.ID
+-> payload.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class StockTakeMutationPayload:
+    success: bool
+    stock_take_id: Optional[strawberry.ID] = None
+    errors: Optional[List[MutationError]] = None
+-> query.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.core.graphql.errors import MutationError
+
+
+@strawberry.type
+class StockTakeMutationPayload:
+    success: bool
+    stock_take_id: Optional[strawberry.ID] = None
+    errors: Optional[List[MutationError]] = None
+-> mutations.py -> import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.stocktake.graphql.inputs import SaveStockCountsInput, StartStockTakeInput, StockTakeIdInput
+from lrb.stocktake.graphql.payload import StockTakeMutationPayload
+from lrb.stocktake.services.cancel_stock_take import cancel_stock_take
+from lrb.stocktake.services.post_stock_take import post_stock_take
+from lrb.stocktake.services.save_counts import save_counts
+from lrb.stocktake.services.start_stock_take import start_stock_take
+
+
+def _run(info, action) -> StockTakeMutationPayload:
+    user = get_current_user_or_raise(info)
+    branch = get_active_branch(info, user=user)
+    try:
+        take = action(user, branch)
+        return StockTakeMutationPayload(success=True, stock_take_id=take.pk)
+    except ApplicationError as e:
+        return StockTakeMutationPayload(success=False, errors=[format_application_error(e)])
+
+
+def _scope(user, branch, stock_take_id) -> dict:
+    return {
+        "stock_take_id": stock_take_id,
+        "company_id": str(user.company_id),
+        "branch_id": str(branch.pk),
+    }
+
+
+@strawberry.type
+class StockTakeMutation:
+    @strawberry.mutation
+    @require_permission("stocktake.add_stocktake")
+    def start_stock_take(self, info: strawberry.Info, input: StartStockTakeInput) -> StockTakeMutationPayload:
+        return _run(info, lambda user, branch: start_stock_take(
+            company=user.company, branch=branch, note=input.note, user=user
+        ))
+
+    @strawberry.mutation
+    @require_permission("stocktake.add_stocktake")
+    def save_stock_counts(self, info: strawberry.Info, input: SaveStockCountsInput) -> StockTakeMutationPayload:
+        return _run(info, lambda user, branch: save_counts(
+            counts=[(c.line_id, c.counted_quantity) for c in input.counts],
+            **_scope(user, branch, input.stock_take_id),
+        ))
+
+    @strawberry.mutation
+    @require_permission("stocktake.post_stocktake")
+    def post_stock_take(self, info: strawberry.Info, input: StockTakeIdInput) -> StockTakeMutationPayload:
+        return _run(info, lambda user, branch: post_stock_take(
+            user=user, **_scope(user, branch, input.stock_take_id)
+        ))
+
+    @strawberry.mutation
+    @require_permission("stocktake.post_stocktake")
+    def cancel_stock_take(self, info: strawberry.Info, input: StockTakeIdInput) -> StockTakeMutationPayload:
+        return _run(info, lambda user, branch: cancel_stock_take(
+            **_scope(user, branch, input.stock_take_id)
+        ))
+
+
+--------------------------------------------------------------------------------------------
+INVOICE APP
+
+--------------------------------------------------------------------------------------------
+models.py -> from django.conf import settings
+from django.db import models
+from django.db.models import Q
+
+from lrb.core.models.base import BaseModel
+from lrb.core.models.fields import MoneyField, QuantityField
+
+
+class InvoiceStatus(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    ISSUED = "issued", "Issued"
+    VOID = "void", "Void"
+
+
+def _user_fk(**kwargs):
+    return models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+", **kwargs)
+
+
+class Invoice(BaseModel):
+    company = models.ForeignKey("company.Company", on_delete=models.CASCADE, related_name="sales_invoices")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="sales_invoices")
+    customer = models.ForeignKey("customers.Customer", on_delete=models.PROTECT, related_name="sales_invoices")
+    number = models.PositiveIntegerField(null=True, blank=True)  # given at issue, so no gaps
+    status = models.CharField(max_length=10, choices=InvoiceStatus.choices, default=InvoiceStatus.DRAFT)
+    due_days = models.PositiveSmallIntegerField(default=14)
+    issued_on = models.DateField(null=True, blank=True)
+    due_date = models.DateField(null=True, blank=True)
+    note = models.CharField(max_length=500, blank=True, default="")
+    total = MoneyField(default=0)
+    created_by = _user_fk()
+    issued_by = _user_fk(null=True, blank=True)
+    voided_by = _user_fk(null=True, blank=True)
+    voided_at = models.DateTimeField(null=True, blank=True)
+    void_reason = models.CharField(max_length=200, blank=True, default="")
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["branch", "status", "issued_on"], name="invoice_branch_status_idx")]
+        constraints = [
+            models.UniqueConstraint(fields=["branch", "number"], name="unique_invoice_number"),
+            models.UniqueConstraint(fields=["company", "request_id"], name="unique_invoice_request"),
+        ]
+
+
+class InvoiceLine(BaseModel):
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="lines")
+    position = models.PositiveSmallIntegerField()
+    description = models.CharField(max_length=200)
+    quantity = QuantityField()
+    unit_price = MoneyField()
+    total = MoneyField()
+
+    class Meta:
+        ordering = ["position"]
+
+
+class CreditNote(BaseModel):
+    """Append-only: the only way to reduce an issued invoice short of voiding it."""
+
+    invoice = models.ForeignKey(Invoice, on_delete=models.PROTECT, related_name="credit_notes")
+    branch = models.ForeignKey("branches.Branch", on_delete=models.PROTECT, related_name="+")
+    number = models.PositiveIntegerField()
+    amount = MoneyField()
+    reason = models.CharField(max_length=200)
+    issued_on = models.DateField()
+    created_by = _user_fk()
+    request_id = models.UUIDField()
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["branch", "number"], name="unique_credit_note_number"),
+            models.UniqueConstraint(fields=["invoice", "request_id"], name="unique_credit_note_request"),
+            models.CheckConstraint(condition=Q(amount__gt=0), name="credit_note_amount_gt_0"),
+        ]
+-> permissions.py -> # (codename, label, category). Roles are admin-defined collections of these.
+PERMISSION_REGISTRY = [
+    ("invoicing.view_invoice", "Can view invoices and credit notes", "invoicing"),
+    ("invoicing.add_invoice", "Can draft, edit and discard invoices", "invoicing"),
+    ("invoicing.issue_invoice", "Can issue invoices (also needs: record a debt)", "invoicing"),
+    ("invoicing.void_invoice", "Can void issued invoices", "invoicing"),
+    ("invoicing.add_credit_note", "Can raise credit notes", "invoicing"),
+]
+-> signals.py -> from django.db.models.signals import post_delete, post_save
+
+from lrb.core.cache.invalidation import invalidate_policy
+from lrb.invoicing.cache_policies import INVOICE_STATS
+
+
+def _clear(sender, instance, **kwargs):
+    if kwargs.get("raw"):
+        return
+    invoice = getattr(instance, "invoice", instance)  # CreditNote -> its invoice
+    invalidate_policy(
+        policy=INVOICE_STATS,
+        company_id=str(invoice.company_id),
+        params={"branch_id": str(invoice.branch_id)},
+    )
+
+
+def connect():
+    from lrb.invoicing.models import CreditNote, Invoice
+
+    for model in (Invoice, CreditNote):
+        for signal, name in ((post_save, "save"), (post_delete, "delete")):
+            signal.connect(_clear, sender=model, weak=False,
+                           dispatch_uid=f"invoicing-stats-{name}-{model.__name__}")
+-> cache_policies.py -> from lrb.core.cache import CachePolicy, Consistency, register_policy
+
+INVOICE_STATS = register_policy(
+    CachePolicy(
+        name="invoicing.stats",
+        owner="invoicing",
+        consistency=Consistency.BOUNDED_STALE,
+        ttl=60,
+        stale_ttl=300,
+        description="Per-branch invoice totals for this month. Display only.",
+        loader="lrb.invoicing.selectors.get_invoice_stats.get_invoice_stats",
+    )
+)
+-> apps.py -> from django.apps import AppConfig
+
+
+class InvoicingConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "lrb.invoicing"
+    label = "invoicing"
+
+    def ready(self):
+        from lrb.core.money.usage import register_money_usage
+        from lrb.invoicing import signals
+        from lrb.invoicing.models import Invoice
+        from lrb.invoicing.services.convert_money import convert_invoicing_money
+
+        signals.connect()
+        register_money_usage(
+            name="invoicing",
+            has_data=lambda *, company: Invoice.objects.filter(company=company).exists(),
+            convert=convert_invoicing_money,
+        )
+-> amounts.py -> """Pure invoice maths."""
+from decimal import Decimal
+
+
+def split_credit(*, amount: Decimal, balance: Decimal) -> tuple[Decimal, Decimal]:
+    """(comes off the debt, goes to the wallet). Credit on a paid invoice is not lost."""
+    off_debt = min(amount, max(balance, Decimal(0)))
+    return off_debt, amount - off_debt
+
+
+def invoice_label(number: int | None) -> str:
+    return f"INV-{number:04d}" if number else "Draft"
+
+
+def credit_note_label(number: int) -> str:
+    return f"CN-{number:04d}"
+-> admin.py -> from django.contrib import admin
+
+from lrb.core.admin import BaseModelAdmin
+from lrb.invoicing.models import Invoice
+
+
+@admin.register(Invoice)
+class InvoiceAdmin(BaseModelAdmin):
+    list_display = ["number", "branch", "customer", "status", "total", "issued_on"]
+
+    # Read-only: an issued invoice already moved the customer's balance.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+-> selectors -> get_billable_customer.py -> from lrb.core.tenancy import require_company_id
+from lrb.customers.models import Customer
+
+
+def get_billable_customer(*, company_id, customer_id) -> Customer | None:
+    return Customer.objects.filter(
+        pk=customer_id, company_id=require_company_id(company_id), is_active=True
+    ).first()
+
+
+def list_billable_customers(*, company_id, search: str = ""):
+    qs = Customer.objects.filter(company_id=require_company_id(company_id), is_active=True)
+    if search:
+        qs = qs.filter(name__icontains=search)
+    return qs.order_by("name", "pk")
+-> get_cached_invoice_stats.py -> from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.cache import cached_read
+from lrb.invoicing.cache_policies import INVOICE_STATS
+
+
+def get_cached_invoice_stats(*, company_id: str, branch_id: str) -> dict:
+    return cached_read(
+        policy=INVOICE_STATS, company_id=company_id,
+        params={"branch_id": require_branch_id(branch_id)},
+    )
+-> get_invoice_stats.py -> from django.db.models import Sum
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.core import local_today
+from lrb.core.clock.zones import get_company_timezone
+from lrb.core.tenancy import require_company_id
+from lrb.invoicing.models import CreditNote, Invoice, InvoiceStatus
+
+
+def get_invoice_stats(*, company_id: str, branch_id: str) -> dict:
+    """Cache loader: plain strings in and out."""
+    company_id, branch_id = require_company_id(company_id), require_branch_id(branch_id)
+    first = local_today(tz=get_company_timezone(company_id=company_id)).replace(day=1)
+    invoices = Invoice.objects.filter(company_id=company_id, branch_id=branch_id)
+    billed = invoices.filter(status=InvoiceStatus.ISSUED, issued_on__gte=first).aggregate(s=Sum("total"))["s"]
+    credited = CreditNote.objects.filter(
+        invoice__company_id=company_id, branch_id=branch_id, issued_on__gte=first
+    ).aggregate(s=Sum("amount"))["s"]
+    return {
+        "drafts": invoices.filter(status=InvoiceStatus.DRAFT).count(),
+        "billed_this_month": str(billed or 0),
+        "credited_this_month": str(credited or 0),
+    }
+-> get_invoice.py -> from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.tenancy import require_company_id
+from lrb.invoicing.models import Invoice
+
+
+def get_invoice(*, invoice_id, company_id, branch_id, for_update: bool = False) -> Invoice | None:
+    """for_update locks the row. Call that only inside a transaction."""
+    qs = Invoice.objects.filter(
+        pk=invoice_id,
+        company_id=require_company_id(company_id),
+        branch_id=require_branch_id(branch_id),
+    )
+    qs = qs.select_for_update() if for_update else qs.select_related("customer")
+    return qs.first()
+
+
+def get_invoice_by_request(*, company_id, branch_id, request_id) -> Invoice | None:
+    return Invoice.objects.filter(
+        company_id=require_company_id(company_id),
+        branch_id=require_branch_id(branch_id),
+        request_id=request_id,
+    ).first()
+-> get_invoiced_revenue.py -> from decimal import Decimal
+
+from django.db.models import Sum
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.clock.ranges import apply_date_range
+from lrb.core.tenancy import require_company_id
+from lrb.invoicing.models import CreditNote, Invoice, InvoiceStatus
+
+
+def get_invoiced_revenue(*, company_id, branch_id, date_range=None) -> Decimal:
+    """Issued invoices minus credit notes, each counted on its own date. Void ones count for nothing."""
+    company_id, branch_id = require_company_id(company_id), require_branch_id(branch_id)
+    invoices = apply_date_range(
+        Invoice.objects.filter(company_id=company_id, branch_id=branch_id, status=InvoiceStatus.ISSUED),
+        "issued_on", date_range=date_range, kind="date",
+    )
+    notes = apply_date_range(
+        CreditNote.objects.filter(invoice__company_id=company_id, branch_id=branch_id),
+        "issued_on", date_range=date_range, kind="date",
+    )
+    billed = invoices.aggregate(s=Sum("total"))["s"] or Decimal(0)
+    credited = notes.aggregate(s=Sum("amount"))["s"] or Decimal(0)
+    return billed - credited
+-> get_next_number.py -> from django.db.models import Max
+
+from lrb.invoicing.models import CreditNote, Invoice
+
+
+def get_next_invoice_number(*, branch_id) -> int:
+    """Call only while holding the branch lock."""
+    return (Invoice.objects.filter(branch_id=branch_id).aggregate(n=Max("number"))["n"] or 0) + 1
+
+
+def get_next_credit_note_number(*, branch_id) -> int:
+    return (CreditNote.objects.filter(branch_id=branch_id).aggregate(n=Max("number"))["n"] or 0) + 1
+ -> list_invoice_parts.py -> from decimal import Decimal
+
+from django.db.models import Sum
+
+from lrb.invoicing.models import CreditNote, Invoice
+
+
+def list_invoice_lines(*, invoice: Invoice):
+    return invoice.lines.all()
+
+
+def list_credit_notes(*, invoice: Invoice):
+    return invoice.credit_notes.all()
+
+
+def get_credited_total(*, invoice: Invoice) -> Decimal:
+    return invoice.credit_notes.aggregate(s=Sum("amount"))["s"] or Decimal(0)
+
+
+def get_credit_note(*, invoice: Invoice, request_id) -> CreditNote | None:
+    return invoice.credit_notes.filter(request_id=request_id).first()
+-> list_invoices.py -> from django.db.models import OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce
+
+from lrb.branches.selectors.require_branch import require_branch_id
+from lrb.core.models.fields import MoneyField
+from lrb.core.tenancy import require_company_id
+from lrb.invoicing.models import CreditNote, Invoice
+
+
+def list_invoices(*, company_id, branch_id, status: str = "", search: str = ""):
+    credits = CreditNote.objects.filter(invoice=OuterRef("pk")).order_by().values("invoice")
+    qs = (
+        Invoice.objects.filter(
+            company_id=require_company_id(company_id), branch_id=require_branch_id(branch_id)
+        )
+        .select_related("customer")
+        .annotate(credited=Coalesce(
+            Subquery(credits.annotate(s=Sum("amount")).values("s")), Value(0), output_field=MoneyField()
+        ))
+    )
+    if status:
+        qs = qs.filter(status=status)
+    if search:
+        match = Q(customer__name__icontains=search) | Q(customer__phone__icontains=search)
+        digits = search.upper().removeprefix("INV-")
+        if digits.isdecimal() and len(digits) < 10:
+            match |= Q(number=int(digits))
+        qs = qs.filter(match)
+    return qs.order_by("-created_at", "pk")
+-> list_money_rows.py -> from lrb.invoicing.models import CreditNote, Invoice
+
+
+def list_invoices_for_update(*, company_id):
+    return Invoice.objects.select_for_update().filter(company_id=company_id)
+
+
+def list_credit_notes_for_update(*, company_id):
+    return CreditNote.objects.select_for_update().filter(invoice__company_id=company_id)
+-> services ->  _common.py -> """Lock order: branch -> company currency -> invoice -> customer row."""
+from lrb.branches.models import Branch
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.money.amounts import quantize_money, validate_money_amount
+from lrb.core.money.company import get_company_currency
+from lrb.core.quantity import validate_quantity
+from lrb.invoicing.selectors.get_billable_customer import get_billable_customer
+from lrb.invoicing.selectors.get_invoice import get_invoice
+
+MAX_LINES = 100
+
+
+def lock_branch_and_currency(*, company_id, branch_id) -> str:
+    # The branch lock serialises numbering and makes the retry checks race-free.
+    Branch.objects.select_for_update(no_key=True).get(pk=branch_id, company_id=company_id)
+    return get_company_currency(company_id=company_id, lock=True).code
+
+
+def require_invoice(*, invoice_id, company_id, branch_id):
+    invoice = get_invoice(
+        invoice_id=invoice_id, company_id=company_id, branch_id=branch_id, for_update=True
+    )
+    if invoice is None:
+        raise AppValidationError(message="Invoice not found.", field="invoice_id")
+    return invoice
+
+
+def require_status(invoice, status, message: str):
+    if invoice.status != status:
+        raise BusinessRuleViolationError(message=message)
+
+
+def require_reason(reason: str) -> str:
+    reason = (reason or "").strip()
+    if not reason:
+        raise AppValidationError(message="Say why.", field="reason")
+    return reason[:200]
+
+
+def clean_draft(*, company_id, currency, customer_id, lines: list[dict], due_days: int, note: str):
+    """Returns (invoice fields, line rows). The server works out every total."""
+    customer = get_billable_customer(company_id=company_id, customer_id=customer_id)
+    if customer is None:
+        raise AppValidationError(message="Choose an active customer.", field="customer_id")
+    if not 0 <= due_days <= 365:
+        raise AppValidationError(message="Payment terms are 0 to 365 days.", field="due_days")
+    if not 0 < len(lines) <= MAX_LINES:
+        raise AppValidationError(message=f"Add 1 to {MAX_LINES} lines.", field="lines")
+
+    rows = []
+    for position, line in enumerate(lines):
+        description = (line["description"] or "").strip()[:200]
+        if not description:
+            raise AppValidationError(message="Every line needs a description.", field="lines")
+        quantity = validate_quantity(value=line["quantity"], field="lines")
+        price = validate_money_amount(amount=line["unit_price"], currency=currency, field="lines")
+        total = quantize_money(quantity * price, currency=currency)
+        if total <= 0:
+            raise AppValidationError(message="Every line must come to more than zero.", field="lines")
+        rows.append({"position": position, "description": description,
+                     "quantity": quantity, "unit_price": price, "total": total})
+
+    total = validate_money_amount(
+        amount=sum(r["total"] for r in rows), currency=currency, field="lines"
+    )
+    return {"customer": customer, "due_days": due_days,
+            "note": (note or "").strip()[:500], "total": total}, rows
+-> convert_money.py -> from django.db import transaction
+
+from lrb.core.money.amounts import quantize_money
+from lrb.invoicing.selectors.list_invoice_parts import list_invoice_lines
+from lrb.invoicing.selectors.list_money_rows import list_credit_notes_for_update, list_invoices_for_update
+
+
+@transaction.atomic
+def convert_invoicing_money(*, company, rate, to_currency) -> int:
+    def money(value):
+        return quantize_money(value * rate, currency=to_currency)
+
+    count = 0
+    for invoice in list_invoices_for_update(company_id=company.pk):
+        total = 0
+        for line in list_invoice_lines(invoice=invoice):
+            line.unit_price, line.total = money(line.unit_price), money(line.total)
+            line.save(update_fields=["unit_price", "total", "updated_at"])
+            total += line.total
+        invoice.total = total  # still equals the sum of its lines after rounding
+        invoice.save(update_fields=["total", "updated_at"])
+        count += 1
+    for note in list_credit_notes_for_update(company_id=company.pk):
+        converted = money(note.amount)
+        if converted:  # zero would break the constraint
+            note.amount = converted
+            note.save(update_fields=["amount", "updated_at"])
+    return count
+-> create_credit_note.py -> from django.db import transaction
+
+from lrb.core.clock.core import local_today
+from lrb.core.exceptions import AppValidationError, BusinessRuleViolationError
+from lrb.core.money.amounts import validate_money_amount
+from lrb.customers.services.reverse_credit import reverse_credit
+from lrb.invoicing.amounts import credit_note_label, invoice_label
+from lrb.invoicing.models import CreditNote, InvoiceStatus
+from lrb.invoicing.selectors.get_next_number import get_next_credit_note_number
+from lrb.invoicing.selectors.list_invoice_parts import get_credit_note, get_credited_total
+from lrb.invoicing.services._common import (
+    lock_branch_and_currency, require_invoice, require_reason, require_status,
+)
+
+
+@transaction.atomic
+def create_credit_note(*, company_id, branch_id, invoice_id, amount, reason: str, request_id,
+                       user) -> CreditNote:
+    currency = lock_branch_and_currency(company_id=company_id, branch_id=branch_id)
+    invoice = require_invoice(invoice_id=invoice_id, company_id=company_id, branch_id=branch_id)
+    previous = get_credit_note(invoice=invoice, request_id=request_id)
+    if previous:
+        return previous
+    require_status(invoice, InvoiceStatus.ISSUED, "Only an issued invoice can be credited.")
+    amount = validate_money_amount(amount=amount, currency=currency)
+    if amount <= 0:
+        raise AppValidationError(message="Enter an amount above zero.", field="amount")
+    if amount > invoice.total - get_credited_total(invoice=invoice):
+        raise BusinessRuleViolationError(message="That is more than is left on this invoice.")
+
+    note = CreditNote.objects.create(
+        invoice=invoice, branch_id=invoice.branch_id, amount=amount, reason=require_reason(reason),
+        number=get_next_credit_note_number(branch_id=invoice.branch_id),
+        issued_on=local_today(), created_by=user, request_id=request_id,
+    )
+    reverse_credit(
+        company_id=company_id, user=user, customer_id=invoice.customer_id, amount=amount,
+        note=f"{credit_note_label(note.number)} for {invoice_label(invoice.number)}", request_id=note.pk,
+    )
+    return note
+-> create_invoice.py -> from django.db import transaction
+
+from lrb.invoicing.models import Invoice, InvoiceLine
+from lrb.invoicing.selectors.get_invoice import get_invoice_by_request
+from lrb.invoicing.services._common import clean_draft, lock_branch_and_currency
+
+
+@transaction.atomic
+def create_invoice(*, company, branch, user, customer_id, lines: list[dict], due_days: int,
+                   note: str, request_id) -> Invoice:
+    currency = lock_branch_and_currency(company_id=company.pk, branch_id=branch.pk)
+    previous = get_invoice_by_request(company_id=company.pk, branch_id=branch.pk, request_id=request_id)
+    if previous:
+        return previous  # a retry, not a second invoice
+    fields, rows = clean_draft(company_id=company.pk, currency=currency, customer_id=customer_id,
+                               lines=lines, due_days=due_days, note=note)
+    invoice = Invoice.objects.create(
+        company=company, branch=branch, created_by=user, request_id=request_id, **fields
+    )
+    InvoiceLine.objects.bulk_create([InvoiceLine(invoice=invoice, **row) for row in rows])
+    return invoice
+-> discard_invoice.py ->  from django.db import transaction
+
+from lrb.invoicing.models import InvoiceStatus
+from lrb.invoicing.services._common import require_invoice, require_status
+
+
+@transaction.atomic
+def discard_invoice(*, company_id, branch_id, invoice_id) -> None:
+    invoice = require_invoice(invoice_id=invoice_id, company_id=company_id, branch_id=branch_id)
+    require_status(invoice, InvoiceStatus.DRAFT, "An issued invoice cannot be deleted. Void it.")
+    invoice.delete()
+-> issue_invoice.py -> from datetime import timedelta
+
+from django.db import transaction
+
+from lrb.core.clock.core import local_today
+from lrb.customers.services.record_credit_entry import record_credit_entry
+from lrb.invoicing.amounts import invoice_label
+from lrb.invoicing.models import Invoice, InvoiceStatus
+from lrb.invoicing.selectors.get_next_number import get_next_invoice_number
+from lrb.invoicing.services._common import lock_branch_and_currency, require_invoice, require_status
+
+
+@transaction.atomic
+def issue_invoice(*, company_id, branch_id, invoice_id, user) -> Invoice:
+    """Number it and put it on the customer's account. Both happen, or neither."""
+    lock_branch_and_currency(company_id=company_id, branch_id=branch_id)
+    invoice = require_invoice(invoice_id=invoice_id, company_id=company_id, branch_id=branch_id)
+    if invoice.status == InvoiceStatus.ISSUED:
+        return invoice  # retry
+    require_status(invoice, InvoiceStatus.DRAFT, "This invoice is void.")
+
+    invoice.number = get_next_invoice_number(branch_id=invoice.branch_id)
+    invoice.issued_on = local_today()
+    invoice.due_date = invoice.issued_on + timedelta(days=invoice.due_days)
+    invoice.status = InvoiceStatus.ISSUED
+    invoice.issued_by = user
+    # Enforces the credit limit and that the customer is still active.
+    record_credit_entry(
+        company_id=company_id, user=user, repayment=False, customer_id=invoice.customer_id,
+        amount=invoice.total, note=f"Invoice {invoice_label(invoice.number)}",
+        request_id=invoice.pk, due_date=invoice.due_date,
+    )
+    invoice.save(update_fields=["number", "issued_on", "due_date", "status", "issued_by", "updated_at"])
+    return invoice
+-> update_invoice.py -> from django.db import transaction
+
+from lrb.invoicing.models import Invoice, InvoiceLine, InvoiceStatus
+from lrb.invoicing.services._common import (
+    clean_draft, lock_branch_and_currency, require_invoice, require_status,
+)
+
+
+@transaction.atomic
+def update_invoice(*, company_id, branch_id, invoice_id, customer_id, lines: list[dict],
+                   due_days: int, note: str) -> Invoice:
+    currency = lock_branch_and_currency(company_id=company_id, branch_id=branch_id)
+    invoice = require_invoice(invoice_id=invoice_id, company_id=company_id, branch_id=branch_id)
+    require_status(invoice, InvoiceStatus.DRAFT, "Only a draft can be edited.")
+    fields, rows = clean_draft(company_id=company_id, currency=currency, customer_id=customer_id,
+                               lines=lines, due_days=due_days, note=note)
+    for name, value in fields.items():
+        setattr(invoice, name, value)
+    invoice.save(update_fields=[*fields, "updated_at"])
+    invoice.lines.all().delete()
+    InvoiceLine.objects.bulk_create([InvoiceLine(invoice=invoice, **row) for row in rows])
+    return invoice
+-> void_invoice.py -> import uuid
+
+from django.db import transaction
+from django.utils import timezone
+
+from lrb.core.exceptions import BusinessRuleViolationError
+from lrb.customers.services.reverse_credit import reverse_credit
+from lrb.invoicing.amounts import invoice_label
+from lrb.invoicing.models import Invoice, InvoiceStatus
+from lrb.invoicing.selectors.list_invoice_parts import list_credit_notes
+from lrb.invoicing.services._common import (
+    lock_branch_and_currency, require_invoice, require_reason, require_status,
+)
+
+
+@transaction.atomic
+def void_invoice(*, company_id, branch_id, invoice_id, reason: str, user) -> Invoice:
+    lock_branch_and_currency(company_id=company_id, branch_id=branch_id)
+    invoice = require_invoice(invoice_id=invoice_id, company_id=company_id, branch_id=branch_id)
+    require_status(invoice, InvoiceStatus.ISSUED, "Only an issued invoice can be voided.")
+    if list_credit_notes(invoice=invoice).exists():
+        raise BusinessRuleViolationError(message="This invoice has credit notes. Credit the rest instead.")
+
+    invoice.void_reason = require_reason(reason)
+    invoice.status = InvoiceStatus.VOID
+    invoice.voided_by = user
+    invoice.voided_at = timezone.now()
+    reverse_credit(
+        company_id=company_id, user=user, customer_id=invoice.customer_id, amount=invoice.total,
+        note=f"Void {invoice_label(invoice.number)}", request_id=uuid.uuid5(invoice.pk, "void"),
+    )
+    invoice.save(update_fields=["status", "void_reason", "voided_by", "voided_at", "updated_at"])
+    return invoice
+-> graphql -> types.py -> import datetime
+from decimal import Decimal
+from typing import List, Optional
+
+import strawberry
+
+# "SalesInvoice...": purchasing already has a GraphQL type called InvoiceType.
+
+
+@strawberry.type
+class SalesInvoiceRowType:
+    id: strawberry.ID
+    number: str
+    status: str
+    customer_name: str
+    total: Decimal
+    credited: Decimal
+    issued_on: Optional[datetime.date]
+    due_date: Optional[datetime.date]
+
+
+@strawberry.type
+class SalesInvoicePageType:
+    items: List[SalesInvoiceRowType]
+    total_count: int
+
+
+@strawberry.type
+class SalesInvoiceLineType:
+    id: strawberry.ID
+    description: str
+    quantity: Decimal
+    unit_price: Decimal
+    total: Decimal
+
+
+@strawberry.type
+class SalesCreditNoteType:
+    id: strawberry.ID
+    number: str
+    amount: Decimal
+    reason: str
+    issued_on: datetime.date
+
+
+@strawberry.type
+class SalesInvoiceType:
+    id: strawberry.ID
+    number: str
+    status: str
+    customer_id: strawberry.ID
+    customer_name: str
+    customer_phone: str
+    customer_address: str
+    customer_tax_id: str
+    due_days: int
+    issued_on: Optional[datetime.date]
+    due_date: Optional[datetime.date]
+    note: str
+    void_reason: str
+    total: Decimal
+    credited: Decimal
+    lines: List[SalesInvoiceLineType]
+    credit_notes: List[SalesCreditNoteType]
+
+
+@strawberry.type
+class SalesInvoiceStatsType:
+    drafts: int
+    billed_this_month: Decimal
+    credited_this_month: Decimal
+
+
+@strawberry.type
+class SalesInvoiceCustomerType:
+    id: strawberry.ID
+    name: str
+    phone: str
+-> inputs.py -> import uuid
+from decimal import Decimal
+from typing import List
+
+import strawberry
+
+
+@strawberry.input
+class SalesInvoiceLineInput:
+    description: str
+    quantity: Decimal
+    unit_price: Decimal
+
+
+@strawberry.input
+class CreateSalesInvoiceInput:
+    customer_id: strawberry.ID
+    lines: List[SalesInvoiceLineInput]
+    request_id: uuid.UUID
+    due_days: int = 14
+    note: str = ""
+
+
+@strawberry.input
+class UpdateSalesInvoiceInput:
+    invoice_id: strawberry.ID
+    customer_id: strawberry.ID
+    lines: List[SalesInvoiceLineInput]
+    due_days: int = 14
+    note: str = ""
+
+
+@strawberry.input
+class VoidSalesInvoiceInput:
+    invoice_id: strawberry.ID
+    reason: str
+
+
+@strawberry.input
+class CreditNoteInput:
+    invoice_id: strawberry.ID
+    amount: Decimal
+    reason: str
+    request_id: uuid.UUID
+-> mappers.py -> from lrb.invoicing.amounts import credit_note_label, invoice_label
+from lrb.invoicing.graphql import types
+
+
+def row_type(i) -> types.SalesInvoiceRowType:
+    return types.SalesInvoiceRowType(
+        id=i.pk, number=invoice_label(i.number), status=i.status, customer_name=i.customer.name,
+        total=i.total, credited=i.credited, issued_on=i.issued_on, due_date=i.due_date,
+    )
+
+
+def invoice_type(i, *, lines, notes) -> types.SalesInvoiceType:
+    c = i.customer
+    return types.SalesInvoiceType(
+        id=i.pk, number=invoice_label(i.number), status=i.status,
+        customer_id=c.pk, customer_name=c.name, customer_phone=c.phone,
+        customer_address=c.address, customer_tax_id=c.tax_id,
+        due_days=i.due_days, issued_on=i.issued_on, due_date=i.due_date,
+        note=i.note, void_reason=i.void_reason, total=i.total,
+        credited=sum((n.amount for n in notes), 0),
+        lines=[types.SalesInvoiceLineType(
+            id=x.pk, description=x.description, quantity=x.quantity,
+            unit_price=x.unit_price, total=x.total) for x in lines],
+        credit_notes=[types.SalesCreditNoteType(
+            id=n.pk, number=credit_note_label(n.number), amount=n.amount,
+            reason=n.reason, issued_on=n.issued_on) for n in notes],
+    )
+-> query.py -> from typing import List, Optional
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.pagination import paginate_queryset
+from lrb.invoicing.graphql import types
+from lrb.invoicing.graphql.mappers import invoice_type, row_type
+from lrb.invoicing.selectors.get_billable_customer import list_billable_customers
+from lrb.invoicing.selectors.get_cached_invoice_stats import get_cached_invoice_stats
+from lrb.invoicing.selectors.get_invoice import get_invoice
+from lrb.invoicing.selectors.list_invoice_parts import list_credit_notes, list_invoice_lines
+from lrb.invoicing.selectors.list_invoices import list_invoices
+
+
+def _scope(info) -> dict:
+    user = get_current_user_or_raise(info)
+    branch = get_active_branch(info, user=user)
+    return {"company_id": str(user.company_id), "branch_id": str(branch.pk)}
+
+
+@strawberry.type
+class InvoicingQuery:
+    @strawberry.field
+    @require_permission("invoicing.view_invoice")
+    def sales_invoice_page(self, info: strawberry.Info, status: str = "", search: str = "",
+                           limit: int = 20, offset: int = 0) -> types.SalesInvoicePageType:
+        items, total = paginate_queryset(
+            list_invoices(**_scope(info), status=status, search=search.strip()),
+            limit=limit, offset=offset)
+        return types.SalesInvoicePageType(items=[row_type(i) for i in items], total_count=total)
+
+    @strawberry.field
+    @require_permission("invoicing.view_invoice")
+    def sales_invoice(self, info: strawberry.Info, id: strawberry.ID) -> Optional[types.SalesInvoiceType]:
+        found = get_invoice(invoice_id=id, **_scope(info))
+        if found is None:
+            return None
+        return invoice_type(found, lines=list_invoice_lines(invoice=found),
+                            notes=list(list_credit_notes(invoice=found)))
+
+    @strawberry.field
+    @require_permission("invoicing.view_invoice")
+    def sales_invoice_stats(self, info: strawberry.Info) -> types.SalesInvoiceStatsType:
+        return types.SalesInvoiceStatsType(**get_cached_invoice_stats(**_scope(info)))
+
+    # Names only, so drafting does not require seeing balances and statements.
+    @strawberry.field
+    @require_permission("invoicing.add_invoice")
+    def sales_invoice_customers(self, info: strawberry.Info,
+                                search: str = "") -> List[types.SalesInvoiceCustomerType]:
+        user = get_current_user_or_raise(info)
+        rows = list_billable_customers(company_id=user.company_id, search=search.strip())[:200]
+        return [types.SalesInvoiceCustomerType(id=c.pk, name=c.name, phone=c.phone) for c in rows]
+-> mutation.py -> from dataclasses import asdict
+
+import strawberry
+
+from lrb.accounts.selectors.get_current_user_or_raise import get_current_user_or_raise
+from lrb.authorization.decorators import require_permission
+from lrb.branches.selectors.get_active_branch import get_active_branch
+from lrb.core.exceptions import ApplicationError
+from lrb.core.graphql.errors import format_application_error
+from lrb.invoicing.graphql import inputs
+from lrb.invoicing.graphql.payload import InvoicingPayload
+from lrb.invoicing.services.create_credit_note import create_credit_note
+from lrb.invoicing.services.create_invoice import create_invoice
+from lrb.invoicing.services.discard_invoice import discard_invoice
+from lrb.invoicing.services.issue_invoice import issue_invoice
+from lrb.invoicing.services.update_invoice import update_invoice
+from lrb.invoicing.services.void_invoice import void_invoice
+
+
+def _run(info, action) -> InvoicingPayload:
+    user = get_current_user_or_raise(info)
+    branch = get_active_branch(info, user=user)
+    ids = {"company_id": str(user.company_id), "branch_id": str(branch.pk)}
+    try:
+        return InvoicingPayload(success=True, invoice_id=action(user, branch, ids))
+    except ApplicationError as e:
+        return InvoicingPayload(success=False, errors=[format_application_error(e)])
+
+
+@strawberry.type
+class InvoicingMutation:
+    @strawberry.mutation
+    @require_permission("invoicing.add_invoice")
+    def create_sales_invoice(self, info: strawberry.Info,
+                             input: inputs.CreateSalesInvoiceInput) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: create_invoice(
+            company=user.company, branch=branch, user=user, **asdict(input)).pk)
+
+    @strawberry.mutation
+    @require_permission("invoicing.add_invoice")
+    def update_sales_invoice(self, info: strawberry.Info,
+                             input: inputs.UpdateSalesInvoiceInput) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: update_invoice(**ids, **asdict(input)).pk)
+
+    @strawberry.mutation
+    @require_permission("invoicing.add_invoice")
+    def discard_sales_invoice(self, info: strawberry.Info, invoice_id: strawberry.ID) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: discard_invoice(invoice_id=invoice_id, **ids))
+
+    # Issuing creates a debt, so it needs the debt permission too.
+    @strawberry.mutation
+    @require_permission("invoicing.issue_invoice")
+    @require_permission("customers.give_credit")
+    def issue_sales_invoice(self, info: strawberry.Info, invoice_id: strawberry.ID) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: issue_invoice(
+            invoice_id=invoice_id, user=user, **ids).pk)
+
+    @strawberry.mutation
+    @require_permission("invoicing.void_invoice")
+    def void_sales_invoice(self, info: strawberry.Info,
+                           input: inputs.VoidSalesInvoiceInput) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: void_invoice(user=user, **ids, **asdict(input)).pk)
+
+    @strawberry.mutation
+    @require_permission("invoicing.add_credit_note")
+    def create_credit_note(self, info: strawberry.Info, input: inputs.CreditNoteInput) -> InvoicingPayload:
+        return _run(info, lambda user, branch, ids: create_credit_note(
+            user=user, **ids, **asdict(input)).invoice_id)

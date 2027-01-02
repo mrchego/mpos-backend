@@ -19,7 +19,7 @@ class TransferQuery:
     ) -> List[StockTransferType]:
         user = get_current_user_or_raise(info)
         branch = get_active_branch(info, user=user)
-        rows, _total = list_stock_transfers(
+        rows, _ = list_stock_transfers(
             company_id=str(user.company_id),
             branch_id=str(branch.pk),
             limit=min(max(limit, 1), 100),

@@ -26,7 +26,7 @@ def list_products(
         qs = qs.filter(is_active=is_active)
 
     if search:
-        qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search))
+        qs = qs.filter(Q(name__icontains=search) | Q(sku__icontains=search) | Q(barcode__icontains=search))
 
     qs = apply_date_range(
         qs,
